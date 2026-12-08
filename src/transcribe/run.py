@@ -1,5 +1,6 @@
 """Foreground transcription run and artifact generation."""
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -13,7 +14,7 @@ from typing import Callable
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .engine import EngineError, FluidAudioEngine, parse_speakers
+from .engine import EngineError, FluidAudioEngine, parse_speakers, resolve_asr_target
 
 BAD_PATH_CHARS_RE = re.compile(r"[\x00-\x1f/:]+")
 ARTIFACT_NAMES = ("transcript.md", "transcript.json", "manifest.json", "transcript.srt", "transcript.vtt")
@@ -65,7 +66,22 @@ def format_duration(sec: float) -> str:
     return f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
-DEFAULT_OUT_ROOT = Path.home() / "Downloads" / "transcripts"
+def _default_out_root() -> Path:
+    env_root = os.environ.get("TRANSCRIBE_OUT_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser()
+    cfg_file = Path.home() / ".config" / "transcribe" / "out_root"
+    try:
+        if cfg_file.is_file():
+            configured = cfg_file.read_text(encoding="utf-8").strip()
+            if configured:
+                return Path(configured).expanduser()
+    except OSError:
+        pass
+    return Path.home() / "Downloads" / "transcripts"
+
+
+DEFAULT_OUT_ROOT = _default_out_root()
 _REPO_FLUID = Path(__file__).resolve().parents[2] / "vendor" / "fluidaudiocli"
 FLUID = _REPO_FLUID if _REPO_FLUID.exists() else Path(sys.prefix) / "share" / "transcribe" / "vendor" / "fluidaudiocli"
 
@@ -96,17 +112,86 @@ def assign_speaker(w_start: float, w_end: float, diar: list, max_nearest_gap: fl
     return nearest
 
 
+def _smooth_clause_speakers(words: list, speakers: list[str | None]) -> list[str | None]:
+    """Suppress short mid-clause speaker jitter (< 2 words, < 0.8s) without hiding real turns."""
+    if len(words) <= 1:
+        return speakers
+
+    clauses: list[list[int]] = []
+    cur = [0]
+    for i in range(1, len(words)):
+        prev_txt = words[i - 1]["text"].strip()
+        gap = words[i]["start"] - words[i - 1]["end"]
+        if (prev_txt and prev_txt[-1] in ".!?…") or gap > 0.6:
+            clauses.append(cur)
+            cur = [i]
+        else:
+            cur.append(i)
+    clauses.append(cur)
+
+    smoothed = list(speakers)
+    for cl in clauses:
+        if len(cl) <= 1:
+            continue
+        runs: list[list] = []
+        for idx in cl:
+            sp = smoothed[idx]
+            if runs and runs[-1][0] == sp:
+                runs[-1][1].append(idx)
+            else:
+                runs.append([sp, [idx]])
+        if len(runs) <= 1:
+            continue
+
+        dur_by_spk: dict[str, float] = {}
+        for idx in cl:
+            sp = smoothed[idx]
+            if sp is not None:
+                dur_by_spk[sp] = dur_by_spk.get(sp, 0.0) + max(words[idx]["end"] - words[idx]["start"], 0.05)
+        dom = max(dur_by_spk, key=dur_by_spk.get) if dur_by_spk else None
+
+        for r_i, (sp, idxs) in enumerate(runs):
+            dur = words[idxs[-1]]["end"] - words[idxs[0]]["start"]
+            if sp == dom or len(idxs) > 2 or dur >= 0.8:
+                continue
+            left_sp = runs[r_i - 1][0] if r_i > 0 else None
+            right_sp = runs[r_i + 1][0] if r_i + 1 < len(runs) else None
+            left_gap = (words[idxs[0]]["start"] - words[idxs[0] - 1]["end"]) if r_i > 0 else 0.0
+            right_gap = (words[idxs[-1] + 1]["start"] - words[idxs[-1]]["end"]) if r_i + 1 < len(runs) else 0.0
+            if left_sp is not None and right_sp is not None and left_sp == right_sp:
+                replacement = left_sp
+            elif r_i == 0 and right_sp is not None and right_gap < 0.35:
+                replacement = right_sp
+            elif r_i == len(runs) - 1 and left_sp is not None and left_gap < 0.35:
+                replacement = left_sp
+            elif dom is not None and sp != dom and left_gap < 0.35 and right_gap < 0.35:
+                replacement = dom
+            else:
+                continue
+            for idx in idxs:
+                smoothed[idx] = replacement
+    return smoothed
+
+
 def merge_words_to_turns(words: list, diar: list, max_gap: float = 1.5,
                          max_chars: int = 600, max_duration: float = float("inf")) -> list[dict]:
-    turns = []
+    if not words:
+        return []
     candidates, cursor, nearest_gap = [], 0, 5.0
     diar = sorted(diar, key=lambda seg: seg[0])
+    word_speakers: list[str | None] = []
     for word in words:
         while cursor < len(diar) and diar[cursor][0] <= word["end"] + nearest_gap:
             candidates.append(diar[cursor])
             cursor += 1
         candidates = [seg for seg in candidates if seg[1] >= word["start"] - nearest_gap]
-        speaker = assign_speaker(word["start"], word["end"], candidates, nearest_gap)
+        word_speakers.append(assign_speaker(word["start"], word["end"], candidates, nearest_gap))
+
+    if diar:
+        word_speakers = _smooth_clause_speakers(words, word_speakers)
+
+    turns = []
+    for word, speaker in zip(words, word_speakers):
         text = word["text"].strip()
         last = turns[-1] if turns else None
         if (last is not None and last["speaker"] == speaker
@@ -275,22 +360,23 @@ def _publish_artifacts(out_dir: Path, artifacts: dict[str, str], overwrite: bool
 
 
 def run(input, *, out: Path | None = None, out_root: Path | None = None,
-        speakers: str = "auto", lang: str = "auto", diar_mode: str = "streaming",
-        asr_model: str = "v3", keep_tmp: bool = False, formats=(),
-        overwrite: bool = False, on_stage: Callable[[str], None] | None = None) -> RunResult:
+        speakers: str = "auto", lang: str = "auto", diar_mode: str = "offline",
+        asr_engine: str = "auto", asr_model: str = "auto", keep_tmp: bool = False,
+        formats=(), overwrite: bool = False, on_stage: Callable[[str], None] | None = None) -> RunResult:
     """Полный прогон: preflight → prep → asr → диаризация → merge → артефакты."""
     workdir = None
     try:
         parse_speakers(speakers)
         subtitle_formats = normalize_formats(formats)
-        if not FLUID.is_file():
+        if diar_mode not in ("streaming", "offline"):
+            raise RunError("неподдерживаемый режим диаризации")
+        resolved_engine, resolved_model = resolve_asr_target(asr_engine, asr_model, lang)
+        if (resolved_engine == "parakeet" or speakers != "off") and not FLUID.is_file():
             raise RunError(f"не найден движок: {FLUID}")
         if not shutil.which("ffmpeg"):
             raise RunError("требуется ffmpeg")
         if out is None and out_root is None:
             raise RunError("укажите --out или --out-root")
-        if asr_model not in ("v2", "v3") or diar_mode not in ("streaming", "offline"):
-            raise RunError("неподдерживаемая модель ASR или режим диаризации")
 
         is_url = "://" in str(input)
         if is_url:
@@ -326,7 +412,12 @@ def run(input, *, out: Path | None = None, out_root: Path | None = None,
         timings["prep_s"] = round(time.perf_counter() - t0, 1)
         duration = _wav_duration(wav)
 
-        engine = FluidAudioEngine(binary=FLUID, model=asr_model, diar_mode=diar_mode)
+        engine = FluidAudioEngine(
+            binary=FLUID,
+            model=resolved_model,
+            diar_mode=diar_mode,
+            asr_engine=resolved_engine,
+        )
         result = engine.transcribe(wav, lang=lang, speakers=speakers, on_stage=on_stage)
         timings["asr_s"] = round(result.asr_s, 1)
         timings["diar_s"] = round(result.diar_s, 1) if result.diar_s is not None else None
@@ -355,7 +446,8 @@ def run(input, *, out: Path | None = None, out_root: Path | None = None,
 
         rtf = round(duration / result.asr_s, 1) if duration > 0 and result.asr_s > 0 else None
         manifest = {**meta, "out_dir": str(out_dir), "timings_s": timings,
-                    "asr_rtf": rtf, "asr_model": asr_model, "diar_mode": result.diar_mode,
+                    "asr_rtf": rtf, "asr_engine": resolved_engine,
+                    "asr_model": resolved_model, "diar_mode": result.diar_mode,
                     "speakers_arg": speakers, "words": len(words), "turns": len(turns),
                     "engine_binary": str(FLUID), "diarization": {
                         "requested": speakers != "off", "status": result.diar_status,

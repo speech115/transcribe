@@ -68,11 +68,26 @@ def test_skill_command_prints_bundled_resource(monkeypatch, capsys, tmp_path):
 def test_doctor_command_reports_preflight(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/ffmpeg")
     monkeypatch.setattr("transcribe.run.FLUID", tmp_path / "engine")
+    monkeypatch.setattr(cli, "_probe_gigaam", lambda: (True, True))
     monkeypatch.setattr(cli, "_probe_diarization", lambda binary: True)
     monkeypatch.setattr(cli.Path, "home", classmethod(lambda cls: tmp_path))
     (tmp_path / "engine").write_text("engine")
     assert cli.main(["doctor"]) == 0
-    assert "diarization=ok" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "gigaam_mlx=ok" in out
+    assert "mlx_metal=ok" in out
+    assert "diarization=ok" in out
+
+
+def test_doctor_fails_when_gigaam_missing(monkeypatch, capsys, tmp_path):
+    binary = tmp_path / "engine"
+    binary.touch()
+    monkeypatch.setattr("transcribe.run.FLUID", binary)
+    monkeypatch.setattr("shutil.which", lambda name: "/synthetic/tool")
+    monkeypatch.setattr(cli, "_probe_gigaam", lambda: (False, False))
+    assert cli.main(["doctor"]) == 2
+    out = capsys.readouterr().out
+    assert "gigaam_mlx=missing" in out
 
 
 def test_doctor_preserves_diarization_error(monkeypatch, capsys, tmp_path):
@@ -81,6 +96,7 @@ def test_doctor_preserves_diarization_error(monkeypatch, capsys, tmp_path):
     binary.touch()
     monkeypatch.setattr("transcribe.run.FLUID", binary)
     monkeypatch.setattr("shutil.which", lambda name: "/synthetic/tool")
+    monkeypatch.setattr(cli, "_probe_gigaam", lambda: (True, True))
     def fail(*args):
         raise EngineError("diar", "CoreML: permission denied")
     monkeypatch.setattr(FluidAudioEngine, "_run_process", fail)
@@ -88,3 +104,19 @@ def test_doctor_preserves_diarization_error(monkeypatch, capsys, tmp_path):
     captured = capsys.readouterr()
     assert "diarization=failed" in captured.out
     assert "CoreML: permission denied" in captured.err
+
+
+def test_cli_passes_engine_and_diar_defaults(monkeypatch, tmp_path):
+    seen = {}
+    md = tmp_path / "transcript.md"
+    md.write_text("text")
+    result = RunResult(tmp_path, md, tmp_path / "transcript.json", tmp_path / "manifest.json", 1, 1, "ru")
+    def fake_run(*args, **kwargs):
+        seen.update(kwargs)
+        return result
+    monkeypatch.setattr(cli, "run", fake_run)
+    monkeypatch.setattr(sys, "argv", ["transcribe", "call.m4a"])
+    cli.main()
+    assert seen["asr_engine"] == "auto"
+    assert seen["asr_model"] == "auto"
+    assert seen["diar_mode"] == "offline"
