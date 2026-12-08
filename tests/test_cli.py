@@ -135,3 +135,18 @@ def test_cli_passes_precision_override(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "argv", ["transcribe", "call.m4a", "--precision", "fp16"])
     cli.main()
     assert seen["precision"] == "fp16"
+
+
+def test_probe_gigaam_handles_missing_and_present_modules(monkeypatch):
+    import types
+
+    monkeypatch.setitem(sys.modules, "gigaam_mlx", None)
+    assert cli._probe_gigaam() == (False, False)
+
+    fake_mlx = types.ModuleType("mlx")
+    fake_core = types.SimpleNamespace(metal=types.SimpleNamespace(is_available=lambda: True))
+    fake_mlx.core = fake_core
+    monkeypatch.setitem(sys.modules, "gigaam_mlx", types.ModuleType("gigaam_mlx"))
+    monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_core)
+    assert cli._probe_gigaam() == (True, True)

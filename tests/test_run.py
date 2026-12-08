@@ -325,14 +325,17 @@ def test_subtitles_bound_length_duration_and_preserve_words():
     assert vtt.startswith("WEBVTT\n\n00:00:00.000 --> ")
     assert srt.count(" --> ") == vtt.count(" --> ") == len(cues)
 
+    long_word = {"start": 10.0, "end": 18.5, "text": "w" * 95}
+    oversized_cues = merge_words_to_turns([long_word], [(10.0, 18.5, "S1")], max_chars=80, max_duration=6.0)
+    assert oversized_cues == [{"speaker": "S1", "start": 10.0, "end": 18.5, "text": "w" * 95}]
+
 
 def test_clause_smoothing_suppresses_short_jitter_but_keeps_real_interruptions():
     words = [
         {"start": 0.0, "end": 0.3, "text": "Мы"},
         {"start": 0.35, "end": 0.65, "text": "сегодня"},
-        {"start": 0.70, "end": 0.90, "text": "тут"},       # 1-word 0.2s jitter -> S1
+        {"start": 0.70, "end": 0.90, "text": "тут"},
         {"start": 0.95, "end": 1.40, "text": "говорили."},
-        # Real pause >= 0.35s and >= 3 words interruption by S2
         {"start": 1.90, "end": 2.20, "text": "Да,"},
         {"start": 2.25, "end": 2.60, "text": "конечно"},
         {"start": 2.65, "end": 3.10, "text": "верно."},

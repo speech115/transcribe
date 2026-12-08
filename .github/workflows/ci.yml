@@ -2,18 +2,16 @@ name: CI
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
   pull_request:
 
-# Push and pull_request runs use distinct refs and check names. This preserves
-# pre-PR branch CI without creating two required "test" checks for one SHA.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   test:
-    name: ${{ github.event_name == 'pull_request' && 'test' || 'branch-test' }}
+    name: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,8 +23,6 @@ jobs:
       - name: Run tests
         run: python -m pytest tests/ -q
 
-  # macOS is a first-class target (the vendored engine is arm64 macOS);
-  # the suite itself is pure-stdlib and runs anywhere.
   test-macos:
     name: test-macos
     runs-on: macos-latest
@@ -35,13 +31,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Install package
-        run: pip install . pytest
-      - name: Verify installed runtime
-        run: |
-          transcribe --help
-          python -c 'import os; from transcribe.run import FLUID; assert FLUID.exists() and os.access(FLUID, os.X_OK), FLUID'
-      - name: Verify wheel architecture
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Build and verify wheel architecture
         run: |
           python -m pip wheel --no-deps . -w /tmp/transcribe-wheel
           wheel=$(find /tmp/transcribe-wheel -name '*.whl' -print -quit)
@@ -49,5 +41,11 @@ jobs:
             *-py3-none-macosx_14_0_arm64.whl) ;;
             *) echo "unexpected wheel: $wheel"; exit 1 ;;
           esac
+      - name: Install package and test dependencies
+        run: pip install /tmp/transcribe-wheel/*.whl pytest
+      - name: Verify installed runtime
+        run: |
+          transcribe --help
+          python -c 'import os; from transcribe.run import FLUID; assert FLUID.exists() and os.access(FLUID, os.X_OK), FLUID'
       - name: Run tests
         run: python -m pytest tests/ -q

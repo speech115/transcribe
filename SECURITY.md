@@ -1,8 +1,8 @@
 # Security Policy
 
 `transcribe` handles private audio and video. Processing stays local: there is
-no hidden cloud upload. Network access is limited to the initial FluidAudio
-model cache and `yt-dlp` for YouTube sources.
+no hidden cloud upload. Network access is limited to the initial model cache
+and `yt-dlp` for YouTube sources.
 
 ## Reporting
 
@@ -24,6 +24,5 @@ Report issues that could:
 - write outside the requested output directory or bypass local-only behavior;
 - hide failures or leave misleading standard artifacts.
 
-The tool passes subprocess arguments as controlled argv and constrains output
-to the requested directory. Vulnerabilities in `yt-dlp`, FluidAudio, Parakeet,
-or macOS itself belong upstream.
+Vulnerabilities in `yt-dlp`, `gigaam-mlx`/MLX, FluidAudio, or macOS itself belong
+upstream.
