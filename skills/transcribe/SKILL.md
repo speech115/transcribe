@@ -7,11 +7,9 @@ description: "Transcribe local audio/video files and YouTube URLs offline with G
 
 ## Before running
 
-Check for an existing transcript first. Default outputs live in
-`~/Downloads/transcripts/<title>/` (or the folder configured via
-`TRANSCRIBE_OUT_ROOT` / `~/.config/transcribe/out_root`, shown in `transcribe --help`);
-match the request against the `source` field of each `manifest.json` there. If one
-matches, work from it instead of transcribing again.
+Check existing transcripts first: inspect `manifest.json` `source` fields in
+the default output root (shown in `transcribe --help`) and reuse a match instead
+of transcribing again.
 
 ## Run
 
@@ -20,42 +18,22 @@ transcribe <file-or-youtube-url> --speakers auto > /dev/null
 ```
 
 For single-speaker lectures, monologues, or solo YouTube talks, skip diarization
-with `--speakers off` to avoid unnecessary work.
+with `--speakers off`.
 
-Redirect stdout: the CLI prints the whole transcript there, and a long recording
-floods the context. The artifact paths and a one-line summary go to stderr.
+Redirect stdout: the CLI prints the whole transcript there and floods context;
+artifact paths and the summary go to stderr.
 
-Invoke the installed `transcribe` directly. Do not run it from a source
-checkout, set `PYTHONPATH`, or call `python -m transcribe`. If it is not on PATH,
-repair the installation with
-`uv tool install git+https://github.com/speech115/transcribe.git`. Run
-`transcribe doctor` when installation health is unclear.
+Invoke the installed `transcribe` directly — never run from a source checkout,
+set `PYTHONPATH`, or call `python -m transcribe`. If missing, reinstall with
+`uv tool install git+https://github.com/speech115/transcribe.git` and check
+health with `transcribe doctor`.
 
-Language, engine, and speaker count are automatic (`auto` runs a fast language probe
-and automatically routes pure English to `FluidAudio Parakeet v3` on ANE, Russian /
-RU+EN code-switching to `GigaAM-Multilingual-v2` INT8 `ru-en` on Metal GPU, and
-other languages to `GigaAM-Multilingual-v2` `auto`, paired with `FluidAudio offline`
-VBx diarization). Use these flags only when needed:
+Language, engine, and speaker count are automatic; run `transcribe --help` for
+flags. Run long jobs in the background; with multiple sources, exit 1 means at
+least one failed — report which ones.
 
-- `--lang ru|en|auto`, `--speakers off|auto|N`
-- `--engine auto|gigaam|parakeet`, `--asr-model auto|multilingual_v2|v4_rnnt|v4_ctc|ultra|v3|v2`
-- `--precision auto|int8|fp16` (`auto` uses pre-quantized INT8 for `multilingual_v2`, FP16 otherwise)
-- `--diar-mode offline|streaming` (`offline` VBx is default for quality; `streaming` is faster)
-- `--out DIR` for one source, `--out-root DIR` for several (`--out` rejects
-  multiple sources)
-- `--overwrite` to replace artifacts in an existing `--out`; without `--out`,
-  a repeated title gets a new `<title> (2)` folder
-- `--formats srt,vtt` for subtitles
-
-With several sources the CLI keeps going after a failure and exits 1 at the end;
-report which sources failed.
-
-YouTube needs `yt-dlp` (`brew install yt-dlp`). Run long downloads in the
-background.
-
-Allow the local transcription and diarization processes to read and write these
-cache paths; CoreML/E5RT diarization or HuggingFace model loading can fail inside
-a restricted sandbox otherwise:
+Allow read/write access to these cache paths; CoreML/E5RT diarization or
+HuggingFace loading can fail inside a restricted sandbox otherwise:
 
 - `~/Library/Application Support/FluidAudio`
 - `~/Library/Caches/fluidaudiocli`
@@ -64,11 +42,9 @@ a restricted sandbox otherwise:
 
 ## Results
 
-Every run writes non-empty `transcript.md`, `transcript.json`, and
-`manifest.json`; subtitles are optional. Read `manifest.json` before reporting
-metrics. If `diarization.status` is `failed`, tell the user the transcript has
-no speaker labels and include `diarization.error`. Read `transcript.md` only
-for follow-up work with the text.
+Read `manifest.json` before reporting metrics. If `diarization.status` is
+`failed`, tell the user the transcript has no speaker labels and include
+`diarization.error`. Read `transcript.md` only for follow-up work with the text.
 
 ## Privacy and engines
 

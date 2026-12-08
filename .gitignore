@@ -4,12 +4,24 @@ __pycache__/
 *.log
 .transcribe-watch.json
 
-# Generated transcription artifacts stay local.
+# Generated transcription artifacts and local media stay local.
 transcript.md
 transcript.json
 manifest.json
 transcript.srt
 transcript.vtt
+engine_*.json
+*.wav
+*.m4a
+*.mp3
+*.mp4
+*.mkv
+*.webm
+*.ogg
+*.flac
+*.mov
+*.aac
+*.opus
 
 # корпус прогонов: личные пути и названия видео, накапливается локально
 docs/research/corpus.jsonl

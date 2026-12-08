@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local offline transcription CLI."""
 import argparse
+import importlib
 import sys
 import shutil
 import sysconfig
@@ -37,7 +38,7 @@ def _probe_diarization(binary: Path) -> None:
 
 def _probe_gigaam() -> tuple[bool, bool]:
     try:
-        import gigaam_mlx  # noqa: F401
+        importlib.import_module("gigaam_mlx")
         import mlx.core as mx
     except ImportError:
         return False, False
@@ -104,14 +105,14 @@ def main(argv: list[str] | None = None):
     p.add_argument("--speakers", default="auto",
                    help="auto (детект) | off (без диаризации) | N (число спикеров)")
     p.add_argument("--lang", default="auto", help="ru | en | auto (по умолчанию auto)")
-    p.add_argument("--out", default=None, help="конкретная папка вывода")
+    p.add_argument("--out", default=None, help="конкретная папка вывода (только для одного источника)")
     p.add_argument("--out-root", default=None,
                    help=f"корневая папка для default output (default {DEFAULT_OUT_ROOT})")
     p.add_argument("--overwrite", action="store_true", help="разрешить перезапись артефактов в --out")
     p.add_argument("--diar-mode", default="offline", choices=["offline", "streaming"],
                    help="offline (точнее VBx, по умолчанию) | streaming (быстрее)")
     p.add_argument("--engine", default="auto", choices=list(ASR_ENGINES),
-                   help="auto (GigaAM для RU/auto, Parakeet для EN) | gigaam | parakeet")
+                   help="auto (языковой probe: EN → Parakeet v3, RU/RU+EN/other → GigaAM) | gigaam | parakeet")
     p.add_argument("--asr-model", default="auto", choices=list(ASR_MODELS),
                    help="auto | multilingual_v2 | v4_rnnt | v4_ctc | ultra | v3 | v2")
     p.add_argument("--precision", default="auto", choices=list(GIGAAM_PRECISIONS),

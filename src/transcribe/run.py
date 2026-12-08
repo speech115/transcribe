@@ -1,4 +1,3 @@
-"""Foreground transcription run and artifact generation."""
 import json
 import os
 import re
@@ -21,14 +20,12 @@ ARTIFACT_NAMES = ("transcript.md", "transcript.json", "manifest.json", "transcri
 
 
 def safe_folder_name(name: str, fallback: str = "transcript") -> str:
-    """Human-readable folder name, preserving media title where possible."""
     clean = BAD_PATH_CHARS_RE.sub(" - ", name or "")
     clean = re.sub(r"\s+", " ", clean).strip(" .-_")
     return clean[:180] or fallback
 
 
 def unique_dir(path: Path) -> Path:
-    """Return path, or path (2), path (3), ... when path already exists."""
     if not path.exists():
         return path
     parent = path.parent
@@ -42,7 +39,7 @@ def unique_dir(path: Path) -> Path:
 
 
 class RunError(Exception):
-    """Любая ошибка прогона; сообщение готово для stderr. Код выхода 1."""
+    pass
 
 
 @dataclass(frozen=True)
@@ -113,7 +110,6 @@ def assign_speaker(w_start: float, w_end: float, diar: list, max_nearest_gap: fl
 
 
 def _smooth_clause_speakers(words: list, speakers: list[str | None]) -> list[str | None]:
-    """Suppress short mid-clause speaker jitter (< 2 words, < 0.8s) without hiding real turns."""
     if len(words) <= 1:
         return speakers
 
@@ -285,7 +281,6 @@ def _render_md(meta: dict, turns: list, multi: bool) -> str:
 
 
 def _subtitle_timestamp(sec: float, separator: str) -> str:
-    """Render a non-negative timestamp with millisecond precision."""
     total_ms = max(0, int(round(float(sec) * 1000)))
     hours, remainder = divmod(total_ms, 3_600_000)
     minutes, remainder = divmod(remainder, 60_000)
@@ -312,7 +307,6 @@ def _render_subtitles(turns: list, multi: bool, fmt: str) -> str:
 
 
 def normalize_formats(formats) -> tuple[str, ...]:
-    """Normalize and validate optional subtitle formats for the run contract."""
     if formats is None:
         return ()
     if isinstance(formats, str):
@@ -337,7 +331,6 @@ def _check_output(out_dir: Path, overwrite: bool) -> None:
 
 
 def _publish_artifacts(out_dir: Path, artifacts: dict[str, str], overwrite: bool) -> None:
-    """Prepare complete artifacts, restoring previous files on publication failure."""
     _check_output(out_dir, overwrite)
     out_dir.mkdir(parents=True, exist_ok=True)
     transaction = Path(tempfile.mkdtemp(prefix=".transcribe-", dir=out_dir))
@@ -379,7 +372,6 @@ def run(input, *, out: Path | None = None, out_root: Path | None = None,
         asr_engine: str = "auto", asr_model: str = "auto", precision: str = "auto",
         keep_tmp: bool = False, formats=(), overwrite: bool = False,
         on_stage: Callable[[str], None] | None = None) -> RunResult:
-    """Полный прогон: preflight → prep → asr → диаризация → merge → артефакты."""
     workdir = None
     try:
         parse_speakers(speakers)
@@ -462,7 +454,6 @@ def run(input, *, out: Path | None = None, out_root: Path | None = None,
             "transcript.json": json.dumps({**meta, "turns": turns, "words": words}, ensure_ascii=False, indent=2),
         }
         if subtitle_formats:
-            # ponytail: indivisible words retain their timing even if one exceeds the cue limits.
             cues = merge_words_to_turns(words, result.segments, max_chars=80, max_duration=6.0)
             for fmt in subtitle_formats:
                 artifacts[f"transcript.{fmt}"] = _render_subtitles(cues, multi, fmt)

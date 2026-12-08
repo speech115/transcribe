@@ -1,9 +1,8 @@
-"""Run local GigaAM (MLX) / FluidAudio ASR and FluidAudio speaker diarization."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
-from typing import Any, Callable
+from typing import Any, Callable, Literal, TypedDict
 import json
 import math
 import os
@@ -41,7 +40,6 @@ def resolve_gigaam_precision(model: str, precision: str = "auto") -> str:
 
 
 def _resolve_hf_snapshot(repo_id: str) -> str:
-    """Resolve HuggingFace repo from local cache first, downloading only on cache miss."""
     from huggingface_hub import snapshot_download
     try:
         return snapshot_download(repo_id, local_files_only=True)
@@ -59,7 +57,6 @@ def _int8_quant_predicate(path: str, mod: Any) -> bool:
 
 
 def _ensure_multilingual_int8_dir() -> Path:
-    """Build or reuse pre-quantized INT8 safetensors cache for Multilingual-v2."""
     target_dir = GIGAAM_INT8_CACHE_ROOT / "multilingual_v2"
     required = ("weights_int8.safetensors", "tokenizer.model", "config.json")
     if all((target_dir / name).is_file() and (target_dir / name).stat().st_size > 0 for name in required):
@@ -108,7 +105,6 @@ def _ensure_multilingual_int8_dir() -> Path:
 
 
 def resolve_asr_target(asr_engine: str, asr_model: str, lang: str = "auto") -> tuple[str, str]:
-    """Resolve (engine, model) from user flags and language."""
     if asr_engine not in ASR_ENGINES:
         raise EngineError("input", f"неподдерживаемый движок ASR: {asr_engine}")
     if asr_model not in ASR_MODELS:
@@ -268,7 +264,6 @@ _EN_STOPWORDS = frozenset({
 
 
 def _classify_probe_language(text: str) -> str:
-    """Classify short probe transcript as 'ru', 'en', or 'auto' for ASR routing."""
     cyr = len(re.findall(r"[А-Яа-яЁё]", text or ""))
     lat = len(re.findall(r"[A-Za-z]", text or ""))
     total = cyr + lat
@@ -364,10 +359,22 @@ def detect_language(text: str) -> str:
         return "ru"
     return "en"
 
+EngineStage = Literal["input", "asr", "diar", "parse"]
+
+
+class WordTiming(TypedDict):
+    start: float
+    end: float
+    text: str
+
+
+SpeakerSegment = tuple[float, float, str, float]
+
+
 class EngineError(Exception):
     """Провал прогона. stage: "input" | "asr" | "diar" | "parse"."""
 
-    def __init__(self, stage: str, reason: str):
+    def __init__(self, stage: EngineStage, reason: str):
         super().__init__(f"[{stage}] {reason}")
         self.stage = stage
         self.reason = reason
@@ -385,8 +392,8 @@ def parse_speakers(value: str) -> int | None:
 
 @dataclass(frozen=True)
 class Transcript:
-    words: list = field(default_factory=list)        # [{"start", "end", "text"}]
-    segments: list = field(default_factory=list)     # [(start, end, "S<n>", quality)]
+    words: list[WordTiming] = field(default_factory=list)
+    segments: list[SpeakerSegment] = field(default_factory=list)
     speakers: int = 1
     language: str = "auto"
     engine: str = ""
@@ -401,8 +408,6 @@ class Transcript:
 
 
 class FluidAudioEngine:
-    """Единый оркестратор локального ASR (GigaAM MLX / FluidAudio) и диаризации."""
-
     def __init__(self, *, binary: Path, model: str = "v3",
                  diar_mode: str = "streaming", asr_engine: str = "parakeet",
                  gigaam_dtype: str = "float16", gigaam_precision: str = "auto"):

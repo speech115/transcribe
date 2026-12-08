@@ -216,11 +216,10 @@ def test_classify_probe_language():
     assert _classify_probe_language("hi") == "auto"
 
 
-def test_auto_mode_probes_language_and_routes_en_or_ru(monkeypatch, tmp_path):
+def test_auto_mode_routes_pure_english_to_parakeet(monkeypatch, tmp_path):
     wav = tmp_path / "clip.wav"
     wav.write_bytes(b"wav")
 
-    # 1. Pure English detected -> Parakeet v3 + sequential offline diarization
     eng_en = FluidAudioEngine(binary=Path("engine"), model="auto", diar_mode="offline", asr_engine="auto")
     diar_calls_en = []
     monkeypatch.setattr(eng_en, "_probe_gigaam_language", lambda w, m: ("en", b"aud", []))
@@ -236,7 +235,11 @@ def test_auto_mode_probes_language_and_routes_en_or_ru(monkeypatch, tmp_path):
     assert tr_en.language == "en"
     assert diar_calls_en == [{"cancel": None}]
 
-    # 2. Russian detected -> GigaAM multilingual_v2 with ru-en + parallel ANE offline diarization
+
+def test_auto_mode_routes_russian_to_gigaam_with_ane_diarization(monkeypatch, tmp_path):
+    wav = tmp_path / "clip.wav"
+    wav.write_bytes(b"wav")
+
     eng_ru = FluidAudioEngine(binary=Path("engine"), model="auto", diar_mode="offline", asr_engine="auto")
     seen_gigaam = {}
     diar_calls_ru = []
