@@ -9,7 +9,9 @@ from transcribe.engine import (
     _normalize_diar,
     _normalize_gigaam_words,
     _normalize_words,
+    _resolve_hf_snapshot,
     resolve_asr_target,
+    resolve_gigaam_precision,
 )
 
 
@@ -173,3 +175,32 @@ def test_gigaam_words_normalization_and_parallel_offline_ane(monkeypatch, tmp_pa
 def test_malformed_gigaam_words_are_engine_errors():
     with pytest.raises(EngineError, match="gigaam-mlx"):
         _normalize_gigaam_words({"segments": [{"words": [{"start": 2.0, "end": 1.0, "text": "bad"}]}]})
+
+
+def test_resolve_hf_snapshot_prefers_local_cache(monkeypatch):
+    import sys
+    import types
+    calls = []
+
+    def fake_snapshot(repo_id, local_files_only=False):
+        calls.append((repo_id, local_files_only))
+        if local_files_only and repo_id == "miss/repo":
+            raise FileNotFoundError("not cached")
+        return f"/cache/{repo_id}"
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(snapshot_download=fake_snapshot))
+    assert _resolve_hf_snapshot("hit/repo") == "/cache/hit/repo"
+    assert _resolve_hf_snapshot("miss/repo") == "/cache/miss/repo"
+    assert calls == [
+        ("hit/repo", True),
+        ("miss/repo", True),
+        ("miss/repo", False),
+    ]
+
+
+def test_resolve_gigaam_precision():
+    assert resolve_gigaam_precision("multilingual_v2", "auto") == "int8"
+    assert resolve_gigaam_precision("v4_rnnt", "auto") == "fp16"
+    assert resolve_gigaam_precision("multilingual_v2", "fp16") == "fp16"
+    with pytest.raises(EngineError, match="точность"):
+        resolve_gigaam_precision("multilingual_v2", "int4")

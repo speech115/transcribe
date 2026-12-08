@@ -14,7 +14,7 @@ from typing import Callable
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .engine import EngineError, FluidAudioEngine, parse_speakers, resolve_asr_target
+from .engine import EngineError, FluidAudioEngine, GIGAAM_PRECISIONS, parse_speakers, resolve_asr_target
 
 BAD_PATH_CHARS_RE = re.compile(r"[\x00-\x1f/:]+")
 ARTIFACT_NAMES = ("transcript.md", "transcript.json", "manifest.json", "transcript.srt", "transcript.vtt")
@@ -229,6 +229,21 @@ def _wav_duration(path: Path) -> float:
         raise RunError(f"не удалось прочитать WAV {path}: {exc}") from exc
 
 
+def _is_wav16k_mono_pcm(path: Path) -> bool:
+    if path.suffix.lower() != ".wav":
+        return False
+    try:
+        with wave.open(str(path), "rb") as wav:
+            return (
+                wav.getnchannels() == 1
+                and wav.getsampwidth() == 2
+                and wav.getframerate() == 16000
+                and wav.getcomptype() == "NONE"
+            )
+    except (OSError, EOFError, wave.Error):
+        return False
+
+
 def _to_wav16k(src: Path, dst: Path):
     _run_checked_tool(
         ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
@@ -361,8 +376,9 @@ def _publish_artifacts(out_dir: Path, artifacts: dict[str, str], overwrite: bool
 
 def run(input, *, out: Path | None = None, out_root: Path | None = None,
         speakers: str = "auto", lang: str = "auto", diar_mode: str = "offline",
-        asr_engine: str = "auto", asr_model: str = "auto", keep_tmp: bool = False,
-        formats=(), overwrite: bool = False, on_stage: Callable[[str], None] | None = None) -> RunResult:
+        asr_engine: str = "auto", asr_model: str = "auto", precision: str = "auto",
+        keep_tmp: bool = False, formats=(), overwrite: bool = False,
+        on_stage: Callable[[str], None] | None = None) -> RunResult:
     """Полный прогон: preflight → prep → asr → диаризация → merge → артефакты."""
     workdir = None
     try:
@@ -370,6 +386,8 @@ def run(input, *, out: Path | None = None, out_root: Path | None = None,
         subtitle_formats = normalize_formats(formats)
         if diar_mode not in ("streaming", "offline"):
             raise RunError("неподдерживаемый режим диаризации")
+        if precision not in GIGAAM_PRECISIONS:
+            raise RunError(f"неподдерживаемая точность: {precision}")
         resolved_engine, resolved_model = resolve_asr_target(asr_engine, asr_model, lang)
         if (resolved_engine == "parakeet" or speakers != "off") and not FLUID.is_file():
             raise RunError(f"не найден движок: {FLUID}")
@@ -406,10 +424,14 @@ def run(input, *, out: Path | None = None, out_root: Path | None = None,
                                  safe_folder_name(title, "youtube" if is_url else "transcript"))
         if source_path is not None and source_path.parent == out_dir and source_path.name in ARTIFACT_NAMES:
             raise RunError("output would overwrite the source file")
-        wav = workdir / "audio_16k.wav"
-        t0 = time.perf_counter()
-        _to_wav16k(src, wav)
-        timings["prep_s"] = round(time.perf_counter() - t0, 1)
+        if not is_url and _is_wav16k_mono_pcm(src):
+            wav = src
+            timings["prep_s"] = 0.0
+        else:
+            wav = workdir / "audio_16k.wav"
+            t0 = time.perf_counter()
+            _to_wav16k(src, wav)
+            timings["prep_s"] = round(time.perf_counter() - t0, 1)
         duration = _wav_duration(wav)
 
         engine = FluidAudioEngine(
@@ -417,6 +439,7 @@ def run(input, *, out: Path | None = None, out_root: Path | None = None,
             model=resolved_model,
             diar_mode=diar_mode,
             asr_engine=resolved_engine,
+            gigaam_precision=precision,
         )
         result = engine.transcribe(wav, lang=lang, speakers=speakers, on_stage=on_stage)
         timings["asr_s"] = round(result.asr_s, 1)
@@ -447,7 +470,8 @@ def run(input, *, out: Path | None = None, out_root: Path | None = None,
         rtf = round(duration / result.asr_s, 1) if duration > 0 and result.asr_s > 0 else None
         manifest = {**meta, "out_dir": str(out_dir), "timings_s": timings,
                     "asr_rtf": rtf, "asr_engine": resolved_engine,
-                    "asr_model": resolved_model, "diar_mode": result.diar_mode,
+                    "asr_model": resolved_model, "asr_precision": getattr(result, "precision", None),
+                    "diar_mode": result.diar_mode,
                     "speakers_arg": speakers, "words": len(words), "turns": len(turns),
                     "engine_binary": str(FLUID), "diarization": {
                         "requested": speakers != "off", "status": result.diar_status,

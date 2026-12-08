@@ -28,16 +28,17 @@ floods the context. The artifact paths and a one-line summary go to stderr.
 Invoke the installed `transcribe` directly. Do not run it from a source
 checkout, set `PYTHONPATH`, or call `python -m transcribe`. If it is not on PATH,
 repair the installation with
-`uv tool install --python 3.12 git+https://github.com/speech115/transcribe.git`. Run
+`uv tool install git+https://github.com/speech115/transcribe.git`. Run
 `transcribe doctor` when installation health is unclear.
 
 Language, engine, and speaker count are automatic (`auto` uses `GigaAM-Multilingual-v2`
-on Metal GPU for `ru`/`auto` with `ru-en` code-switching, `FluidAudio Parakeet v3` on
-ANE for explicit `--lang en`, and `FluidAudio offline` VBx diarization). Use these
+INT8 on Metal GPU for `ru`/`auto` with `ru-en` code-switching, `FluidAudio Parakeet v3`
+on ANE for explicit `--lang en`, and `FluidAudio offline` VBx diarization). Use these
 flags only when needed:
 
 - `--lang ru|en|auto`, `--speakers off|auto|N`
 - `--engine auto|gigaam|parakeet`, `--asr-model auto|multilingual_v2|v4_rnnt|v4_ctc|ultra|v3|v2`
+- `--precision auto|int8|fp16` (`auto` uses pre-quantized INT8 for `multilingual_v2`, FP16 otherwise)
 - `--diar-mode offline|streaming` (`offline` VBx is default for quality; `streaming` is faster)
 - `--out DIR` for one source, `--out-root DIR` for several (`--out` rejects
   multiple sources)
@@ -58,6 +59,7 @@ a restricted sandbox otherwise:
 - `~/Library/Application Support/FluidAudio`
 - `~/Library/Caches/fluidaudiocli`
 - `~/.cache/huggingface`
+- `~/.cache/transcribe`
 
 ## Results
 
