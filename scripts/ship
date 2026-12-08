@@ -28,6 +28,13 @@ for dir in src tests skills scripts .github; do
   fi
 done
 
+uvx ruff check .
+uvx ruff format --check .
+if command -v pyright >/dev/null 2>&1; then
+  pyright
+else
+  uvx pyright
+fi
 uv run --no-project --python 3.13 --with pytest env PYTHONPATH=src pytest tests/ -q
 
 if ! git diff --cached --quiet; then

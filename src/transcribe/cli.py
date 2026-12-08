@@ -1,57 +1,58 @@
 #!/usr/bin/env python3
 """Local offline transcription CLI."""
+
+from __future__ import annotations
+
 import argparse
 import importlib
-import sys
 import shutil
+import sys
 import sysconfig
 import tempfile
 import wave
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal, TypeAlias
 
-from .engine import ASR_ENGINES, ASR_MODELS, GIGAAM_PRECISIONS
-from .run import DEFAULT_OUT_ROOT, RunError, format_duration, normalize_formats, run
+from .run import (
+    ASR_ENGINES,
+    FLUID,
+    RunError,
+    RunOptions,
+    StageName,
+    assert_never,
+    default_out_root,
+    format_duration,
+    normalize_formats,
+    run,
+    run_diarization,
+)
 
-_COMMANDS = frozenset({"doctor", "skill"})
+
+@dataclass(frozen=True, slots=True)
+class TranscribeCmd:
+    inputs: tuple[str, ...]
+    out: Path | None
+    out_root: Path | None
+    opts: RunOptions
 
 
-def _skill_text() -> str:
-    path = (Path(sysconfig.get_path("data")) / "share" / "transcribe" /
-            "skills" / "transcribe" / "SKILL.md")
-    try:
-        return path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise RunError(f"installed skill is unavailable at {path}; reinstall the tool") from exc
-
-
-def _probe_diarization(binary: Path) -> None:
-    from .engine import FluidAudioEngine
-    with tempfile.TemporaryDirectory(prefix="transcribe-doctor-") as tmp:
-        wav_path = Path(tmp) / "probe.wav"
-        with wave.open(str(wav_path), "wb") as wav:
-            wav.setnchannels(1)
-            wav.setsampwidth(2)
-            wav.setframerate(16000)
-            wav.writeframes(b"\0\0" * 8000)
-        FluidAudioEngine(binary=binary)._run_process(wav_path, -1)
+CliCommand: TypeAlias = Literal["doctor", "skill"] | TranscribeCmd
 
 
 def _probe_gigaam() -> tuple[bool, bool]:
     try:
         importlib.import_module("gigaam_mlx")
-        import mlx.core as mx
+        mx = importlib.import_module("mlx.core")
     except ImportError:
         return False, False
     try:
-        metal_ok = bool(mx.metal.is_available())
+        return True, bool(mx.metal.is_available())
     except Exception:
-        metal_ok = False
-    return True, metal_ok
+        return True, False
 
 
 def _doctor() -> None:
-    from .engine import EngineError
-    from .run import FLUID
     gigaam_ok, metal_ok = _probe_gigaam()
     checks = {
         "ffmpeg": bool(shutil.which("ffmpeg")),
@@ -64,102 +65,117 @@ def _doctor() -> None:
     if not (checks["ffmpeg"] and checks["engine"] and checks["gigaam_mlx"]):
         raise RunError("preflight failed")
     try:
-        _probe_diarization(FLUID)
-    except (EngineError, OSError, wave.Error) as exc:
-        print("diarization=failed")
-        raise RunError(f"diarization: {exc}") from exc
+        with tempfile.TemporaryDirectory(prefix="transcribe-doctor-") as tmp:
+            wav = Path(tmp) / "probe.wav"
+            with wave.open(str(wav), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(b"\0\0" * 8000)
+            run_diarization(FLUID, wav, "auto")
+    except (RunError, OSError, wave.Error) as exc:
+        if not (isinstance(exc, RunError) and "noSpeechDetected" in str(exc)):
+            print("diarization=failed")
+            raise RunError(f"diarization: {exc}") from exc
     print("diarization=ok")
 
 
-def _parse_formats(value: str) -> tuple[str, ...]:
-    try:
-        return normalize_formats(value)
-    except RunError as exc:
-        raise argparse.ArgumentTypeError(str(exc)) from exc
-
-
-def _print_result(result) -> None:
-    print(f"✓ {result.speakers} спикер(ов) · {format_duration(result.duration_s)} · {result.language}", file=sys.stderr)
-    print(f"  {result.transcript_md}", file=sys.stderr)
-    print(f"  {result.transcript_json}", file=sys.stderr)
-    print(f"  {result.manifest}", file=sys.stderr)
-    if result.diar_error:
-        print(f"  ⚠ diarization failed; saved ASR without speaker labels: {result.diar_error}",
-              file=sys.stderr)
-    for subtitle_path in result.subtitle_paths:
-        print(f"  {subtitle_path}", file=sys.stderr)
-    if result.workdir is not None:
-        print(f"  отладочные файлы сохранены: {result.workdir}", file=sys.stderr)
-
-
-def _stage_progress(stage):
-    labels = {"preparing": "Preparing audio…", "asr": "Transcribing…",
-              "diar": "Identifying speakers…", "writing": "Writing artifacts…"}
-    if sys.stderr.isatty() and stage in labels:
-        print(f"\r{labels[stage]}", end="", file=sys.stderr, flush=True)
-
-
-def main(argv: list[str] | None = None):
+def parse_cli(argv: list[str] | None = None) -> CliCommand:
     p = argparse.ArgumentParser(prog="transcribe", description=__doc__)
     p.add_argument("inputs", nargs="*", help="локальные медиафайлы или YouTube-URL")
-    p.add_argument("--speakers", default="auto",
-                   help="auto (детект) | off (без диаризации) | N (число спикеров)")
-    p.add_argument("--lang", default="auto", help="ru | en | auto (по умолчанию auto)")
-    p.add_argument("--out", default=None, help="конкретная папка вывода (только для одного источника)")
-    p.add_argument("--out-root", default=None,
-                   help=f"корневая папка для default output (default {DEFAULT_OUT_ROOT})")
-    p.add_argument("--overwrite", action="store_true", help="разрешить перезапись артефактов в --out")
-    p.add_argument("--diar-mode", default="offline", choices=["offline", "streaming"],
-                   help="offline (точнее VBx, по умолчанию) | streaming (быстрее)")
-    p.add_argument("--engine", default="auto", choices=list(ASR_ENGINES),
-                   help="auto (языковой probe: EN → Parakeet v3, RU/RU+EN/other → GigaAM) | gigaam | parakeet")
-    p.add_argument("--asr-model", default="auto", choices=list(ASR_MODELS),
-                   help="auto | multilingual_v2 | v4_rnnt | v4_ctc | ultra | v3 | v2")
-    p.add_argument("--precision", default="auto", choices=list(GIGAAM_PRECISIONS),
-                   help="auto (int8 для multilingual_v2, fp16 для остальных) | int8 | fp16")
-    p.add_argument("--keep-tmp", action="store_true")
-    p.add_argument("--formats", type=_parse_formats, default=(), metavar="LIST",
-                   help="additional subtitle artifacts: srt,vtt")
+    p.add_argument("--speakers", default="auto", help="auto | off | N (число спикеров)")
+    p.add_argument("--lang", default="auto", help="auto | ru | en")
+    p.add_argument(
+        "--engine", default="auto", choices=list(ASR_ENGINES), help="auto | gigaam | parakeet"
+    )
+    p.add_argument("--out", default=None, help="папка вывода (один источник)")
+    p.add_argument("--out-root", default=None, help=f"корень (default {default_out_root()})")
+    p.add_argument("--overwrite", action="store_true", help="перезаписать артефакты в --out")
+    p.add_argument("--formats", default=(), metavar="LIST", help="субтитры: srt,vtt")
     args = p.parse_args(argv)
-
-    if args.inputs and args.inputs[0] in _COMMANDS:
+    if args.inputs and args.inputs[0] in ("doctor", "skill"):
         if len(args.inputs) != 1:
             p.error(f"{args.inputs[0]} не принимает аргументы")
-        try:
-            if args.inputs[0] == "skill":
-                print(_skill_text(), end="")
-            else:
-                _doctor()
-        except RunError as exc:
-            print(f"transcribe: {exc}", file=sys.stderr)
-            return 2
-        return 0
+        return "skill" if args.inputs[0] == "skill" else "doctor"
     if not args.inputs:
         p.error("укажите хотя бы один источник")
     if len(args.inputs) > 1 and args.out:
         p.error("--out нельзя использовать с несколькими источниками; укажите --out-root")
+    try:
+        fmts = normalize_formats(args.formats)
+    except RunError as exc:
+        p.error(str(exc))
+    opts = RunOptions(args.speakers, args.lang, args.engine, fmts, args.overwrite)
+    return TranscribeCmd(
+        tuple(args.inputs),
+        Path(args.out) if args.out else None,
+        Path(args.out_root) if args.out_root else default_out_root(),
+        opts,
+    )
 
+
+def _stage_progress(stage: StageName) -> None:
+    msg = {
+        "preparing": "Preparing audio…",
+        "asr": "Transcribing…",
+        "diar": "Identifying speakers…",
+        "writing": "Writing artifacts…",
+    }[stage]
+    if sys.stderr.isatty():
+        print(f"\r{msg}", end="", file=sys.stderr, flush=True)
+
+
+def _run_batch(cmd: TranscribeCmd) -> int:
     failed = False
-    for source in args.inputs:
+    for source in cmd.inputs:
         try:
-            r = run(source,
-                    out=Path(args.out) if args.out else None,
-                    out_root=Path(args.out_root) if args.out_root else DEFAULT_OUT_ROOT,
-                    speakers=args.speakers, lang=args.lang,
-                    diar_mode=args.diar_mode, asr_engine=args.engine, asr_model=args.asr_model,
-                    precision=args.precision, keep_tmp=args.keep_tmp, formats=args.formats,
-                    overwrite=args.overwrite, on_stage=_stage_progress)
+            r = run(
+                source,
+                out=cmd.out,
+                out_root=cmd.out_root,
+                opts=cmd.opts,
+                on_stage=_stage_progress,
+            )
             if sys.stderr.isatty():
                 print("\r\033[K", end="", file=sys.stderr)
             sys.stdout.write(r.transcript_md.read_text(encoding="utf-8"))
-            _print_result(r)
+            summary = f"✓ {r.speakers} спикер(ов) · {format_duration(r.duration_s)} · {r.language}"
+            print(summary, file=sys.stderr)
+            for p in (r.transcript_md, r.transcript_json, r.manifest, *r.subtitle_paths):
+                print(f"  {p}", file=sys.stderr)
+            if r.diar_error:
+                print(f"  ⚠ diarization failed: {r.diar_error}", file=sys.stderr)
         except (RunError, OSError, UnicodeError) as exc:
             print(f"transcribe: error: {source}: {exc}", file=sys.stderr)
             failed = True
-            continue
+    return 1 if failed else 0
 
-    if failed:
-        sys.exit(1)
+
+def main(argv: list[str] | None = None) -> int:
+    cmd = parse_cli(argv)
+    try:
+        match cmd:
+            case "skill":
+                path = (
+                    Path(sysconfig.get_path("data")) / "share/transcribe/skills/transcribe/SKILL.md"
+                )
+                try:
+                    print(path.read_text(encoding="utf-8"), end="")
+                except OSError as exc:
+                    raise RunError(
+                        f"installed skill is unavailable at {path}; reinstall the tool"
+                    ) from exc
+                return 0
+            case "doctor":
+                _doctor()
+                return 0
+            case TranscribeCmd():
+                return _run_batch(cmd)
+            case _ as unreachable:
+                raise assert_never(unreachable)
+    except RunError as exc:
+        print(f"transcribe: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

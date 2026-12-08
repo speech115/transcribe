@@ -19,7 +19,12 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install test dependencies
-        run: pip install pytest
+        run: pip install pytest ruff pyright
+      - name: Lint and typecheck
+        run: |
+          ruff check .
+          ruff format --check .
+          pyright
       - name: Run tests
         run: python -m pytest tests/ -q
 
