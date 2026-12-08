@@ -3,6 +3,7 @@ import os
 import sys
 import types
 import wave
+from array import array
 from pathlib import Path
 from random import Random
 
@@ -18,12 +19,15 @@ from transcribe.run import (
     Parakeet,
     RunError,
     RunOptions,
+    SpeakerRange,
+    _build_artifacts,
     _fetch_youtube_audio,
     _hf_snapshot,
     _parse_diar,
     _parse_words,
     _publish_artifacts,
     _render_subtitles,
+    _select_probe_offsets,
     _transcribe,
     assign_speaker,
     default_out_root,
@@ -34,6 +38,7 @@ from transcribe.run import (
     parse_speakers,
     resolve_asr_plan,
     run,
+    run_diarization,
     safe_folder_name,
 )
 
@@ -447,3 +452,78 @@ def test_default_out_root_and_wav_ffmpeg_skip(monkeypatch, tmp_path):
     res = run(src, out=tmp_path / "out", opts=RunOptions(speakers="off"))
     assert seen_wavs == [src]
     assert json.loads(res.manifest.read_text())["timings_s"]["prep_s"] == 0.0
+
+
+def test_speaker_range_parsing_and_diarization_flags(monkeypatch, tmp_path):
+    assert parse_speakers("2-4") == SpeakerRange(2, 4)
+    assert parse_speakers("3-3") == 3
+    assert parse_speakers("2+") == SpeakerRange(2, None)
+    for bad in ("0-3", "5-2", "-4", "0+", "2-"):
+        with pytest.raises(RunError, match="--speakers"):
+            parse_speakers(bad)
+
+    seen_cmds = []
+    monkeypatch.setattr(
+        tr, "_run_fluid", lambda cmd, flag, cancel=None: seen_cmds.append(cmd) or {}
+    )
+    wav = tmp_path / "a.wav"
+    run_diarization(Path("/bin/fluid"), wav, SpeakerRange(2, 4), compute_units="ane")
+    run_diarization(Path("/bin/fluid"), wav, SpeakerRange(2, None))
+    assert seen_cmds[0][-4:] == ["--min-speakers", "2", "--max-speakers", "4"]
+    assert "--compute-units" in seen_cmds[0]
+    assert seen_cmds[1][-2:] == ["--min-speakers", "2"]
+
+
+def test_multilingual_routing_and_speech_aware_probe_offsets(tmp_path):
+    assert resolve_asr_plan("auto", "DE") == GigaAm(lang="de")
+    assert resolve_asr_plan("auto", "kk") == GigaAm(lang="kk")
+    assert resolve_asr_plan("auto", "cs") == Parakeet(lang="cs")
+
+    wav = tmp_path / "long.wav"
+    rate, dur = 16000, 60
+    samples = array("h", [0] * (rate * dur))
+    for burst_sec in (12, 30, 48):
+        start = burst_sec * rate
+        for i in range(rate):
+            samples[start + i] = 8000 if i % 2 == 0 else -8000
+    with wave.open(str(wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(samples.tobytes())
+
+    offsets = _select_probe_offsets(wav, win_sec=8)
+    assert len(offsets) == 3
+    secs = [pos / rate for pos in offsets]
+    assert all(abs(sec - (burst - 4)) <= 3.5 for sec, burst in zip(secs, (12, 30, 48), strict=True))
+
+
+def test_crosstalk_overlap_markers_in_turns_and_artifacts(tmp_path):
+    words = [
+        {"start": 0.0, "end": 0.5, "text": "Привет,"},
+        {"start": 0.6, "end": 1.2, "text": "как"},
+        {"start": 1.3, "end": 2.0, "text": "дела?"},
+        {"start": 2.5, "end": 3.0, "text": "Отлично!"},
+    ]
+    diar = [
+        (0.0, 2.1, "S1", 1.0),
+        (1.0, 1.8, "S2", 1.0),
+        (2.4, 3.1, "S2", 1.0),
+    ]
+    turns = merge_words_to_turns(words, diar)
+    assert turns[0]["speaker"] == "S1"
+    assert turns[0]["overlap"] == ["S2"]
+    assert "overlap" not in turns[1]
+
+    artifacts, n_spk, _ = _build_artifacts(
+        tr.LocalFile(path=tmp_path / "call.wav"),
+        tmp_path / "out",
+        3.1,
+        (tuple(words), GigaAm(lang="ru"), DiarOk(segments=tuple(diar), speakers=2), "ru", 0.4),
+        opts=RunOptions(),
+        fmts=(),
+        timing=(0.0, 0.0),
+    )
+    assert n_spk == 2
+    assert "**[00:00 · S1 (+S2)]** Привет, как дела?" in artifacts["transcript.md"]
+    assert json.loads(artifacts["transcript.json"])["turns"][0]["overlap"] == ["S2"]

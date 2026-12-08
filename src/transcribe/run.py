@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import wave
+from array import array
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -25,7 +26,15 @@ AsrEngineName: TypeAlias = Literal["auto", "gigaam", "parakeet"]
 SubtitleFormat: TypeAlias = Literal["srt", "vtt"]
 StageName: TypeAlias = Literal["preparing", "asr", "diar", "writing"]
 StageCallback: TypeAlias = Callable[[StageName], None]
-SpeakerSpec: TypeAlias = Literal["off", "auto"] | int
+
+
+@dataclass(frozen=True, slots=True)
+class SpeakerRange:
+    min_speakers: int | None = None
+    max_speakers: int | None = None
+
+
+SpeakerSpec: TypeAlias = Literal["off", "auto"] | int | SpeakerRange
 SpeakerSegment: TypeAlias = tuple[float, float, str, float]
 DiarInput: TypeAlias = SpeakerSegment | tuple[float, float, str]
 DetectedLang: TypeAlias = Literal["ru", "en", "mixed", "auto"]
@@ -46,6 +55,31 @@ FLUID = (
 )
 GIGAAM_INT8_CACHE_ROOT = Path.home() / ".cache/transcribe/gigaam-int8"
 GIGAAM_REPO, GIGAAM_VAD_REPO = "aystream/GigaAM-Multilingual-v2-mlx", "aystream/GigaAM-VAD-mlx"
+GIGAAM_LANGS = frozenset(
+    (
+        "ru",
+        "en",
+        "kk",
+        "ky",
+        "uz",
+        "be",
+        "fr",
+        "es",
+        "ba",
+        "ka",
+        "hy",
+        "ro",
+        "tk",
+        "az",
+        "tg",
+        "de",
+        "it",
+        "nl",
+        "pl",
+        "pt",
+        "tt",
+    )
+)
 _gigaam_cache: list[tuple[Any, Any, Any]] = []
 _EN_STOPWORDS = frozenset(
     [
@@ -127,7 +161,11 @@ class WordTiming(TypedDict):
     text: str
 
 
-class Turn(TypedDict):
+class _TurnOpt(TypedDict, total=False):
+    overlap: list[str]
+
+
+class Turn(_TurnOpt):
     speaker: str | None
     start: float
     end: float
@@ -250,25 +288,34 @@ def format_duration(sec: float) -> str:
 
 
 def resolve_asr_plan(asr_engine: str, lang: str = "auto") -> AsrPlan:
-    if asr_engine == "auto":
-        return (
-            AutoProbe()
-            if lang == "auto"
-            else (Parakeet("parakeet", "en") if lang == "en" else GigaAm("gigaam", lang))
-        )
+    code = lang.strip().lower() or "auto"
     if asr_engine == "gigaam":
-        return GigaAm(lang=lang)
+        return GigaAm(lang=code)
     if asr_engine == "parakeet":
-        return Parakeet(lang=lang)
-    raise RunError(f"неподдерживаемый движок ASR: {asr_engine}")
+        return Parakeet(lang=code)
+    if asr_engine != "auto":
+        raise RunError(f"неподдерживаемый движок ASR: {asr_engine}")
+    if code == "auto":
+        return AutoProbe()
+    return (
+        Parakeet("parakeet", code)
+        if code == "en" or code not in GIGAAM_LANGS
+        else GigaAm("gigaam", code)
+    )
 
 
 def parse_speakers(value: str) -> SpeakerSpec:
     if value in ("off", "auto"):
         return value
-    if re.fullmatch(r"[0-9]{1,9}", value) and int(value) > 0:
+    if re.fullmatch(r"[1-9][0-9]{0,8}", value):
         return int(value)
-    raise RunError("--speakers: укажите auto, off или положительное целое число")
+    if m := re.fullmatch(r"([1-9][0-9]{0,8})-([1-9][0-9]{0,8})", value):
+        lo, hi = int(m.group(1)), int(m.group(2))
+        if lo <= hi:
+            return lo if lo == hi else SpeakerRange(lo, hi)
+    if m := re.fullmatch(r"([1-9][0-9]{0,8})\+", value):
+        return SpeakerRange(int(m.group(1)), None)
+    raise RunError("--speakers: укажите auto, off, число N или диапазон (2-4, 2+)")
 
 
 def normalize_formats(formats: str | Iterable[str] | None) -> tuple[SubtitleFormat, ...]:
@@ -389,21 +436,51 @@ def _load_gigaam() -> tuple[Any, Any, Any]:
     return _gigaam_cache[0]
 
 
+def _slot_rms(wf: wave.Wave_read, pos: int, frames: int) -> float:
+    wf.setpos(pos)
+    pcm = array("h", wf.readframes(frames))
+    if sys.byteorder != "little":
+        pcm.byteswap()
+    return math.sqrt(sum(s * s for s in pcm) / len(pcm)) if pcm else 0.0
+
+
+def _select_probe_offsets(wav: Path, win_sec: int = 8) -> tuple[int, ...]:
+    if not is_wav16k_mono_pcm(wav):
+        return ()
+    with wave.open(str(wav), "rb") as wf:
+        rate, nframes = wf.getframerate(), wf.getnframes()
+        win = rate * win_sec
+        if nframes <= win * 3:
+            return ()
+        lo = int(nframes * 0.05)
+        hi = max(int(nframes * 0.95) - rate, lo + 1)
+        span = max((hi - lo) // 3, 1)
+        offsets: list[int] = []
+        for i in range(3):
+            seg_lo = lo + i * span
+            seg_hi = hi if i == 2 else lo + (i + 1) * span
+            step = max((seg_hi - seg_lo) // 6, 1)
+            cands = [min(seg_lo + j * step, max(0, nframes - rate)) for j in range(6)]
+            best = max(cands, key=lambda p: _slot_rms(wf, p, rate))
+            if _slot_rms(wf, best, rate) < 50.0:
+                best = round(nframes * (0.15, 0.5, 0.85)[i])
+            offsets.append(max(0, min(nframes - win, best + rate // 2 - win // 2)))
+        return tuple(dict.fromkeys(sorted(offsets)))
+
+
 def _probe_language(wav: Path) -> DetectedLang:
     model, tok, _ = _load_gigaam()
     gigaam, mx = importlib.import_module("gigaam_mlx"), importlib.import_module("mlx.core")
     with tempfile.TemporaryDirectory(prefix="gigaam-probe-") as tmp_dir:
         probe_wav = wav
-        if is_wav16k_mono_pcm(wav):
-            with wave.open(str(wav), "rb") as wf:
-                win, nframes = wf.getframerate() * 8, wf.getnframes()
-                if nframes > win * 3:
-                    probe_wav = Path(tmp_dir) / "probe.wav"
-                    with wave.open(str(probe_wav), "wb") as out:
-                        out.setparams(wf.getparams())
-                        for pos in (0, max(0, nframes // 2 - win // 2), max(0, nframes - win)):
-                            wf.setpos(pos)
-                            out.writeframes(wf.readframes(win))
+        if offsets := _select_probe_offsets(wav):
+            probe_wav = Path(tmp_dir) / "probe.wav"
+            with wave.open(str(wav), "rb") as wf, wave.open(str(probe_wav), "wb") as out:
+                out.setparams(wf.getparams())
+                win = wf.getframerate() * 8
+                for pos in offsets:
+                    wf.setpos(pos)
+                    out.writeframes(wf.readframes(win))
         segs = gigaam.transcribe_file(
             str(probe_wav),
             model=model,
@@ -488,7 +565,7 @@ def _run_fluid(cmd: list[str], flag: str, cancel: Event | None = None) -> dict[s
 def run_diarization(
     binary: Path,
     wav: Path,
-    speakers: Literal["auto"] | int,
+    speakers: Literal["auto"] | int | SpeakerRange,
     *,
     cancel: Event | None = None,
     compute_units: str | None = None,
@@ -496,7 +573,12 @@ def run_diarization(
     cmd = [str(binary), "process", str(wav), "--mode", "offline"]
     if compute_units is not None:
         cmd += ["--compute-units", compute_units]
-    if isinstance(speakers, int):
+    if isinstance(speakers, SpeakerRange):
+        if speakers.min_speakers is not None:
+            cmd += ["--min-speakers", str(speakers.min_speakers)]
+        if speakers.max_speakers is not None:
+            cmd += ["--max-speakers", str(speakers.max_speakers)]
+    elif isinstance(speakers, int):
         cmd += ["--num-speakers", str(speakers)]
     return _run_fluid(cmd, "--output", cancel=cancel)
 
@@ -691,6 +773,20 @@ def _smooth_speakers(words: Sequence[WordTiming], speakers: list[str | None]) ->
     return smoothed
 
 
+def _turn_overlaps(turn: Turn, ordered_diar: Sequence[DiarInput]) -> list[str]:
+    t0, t1, main_spk = turn["start"], turn["end"], turn["speaker"]
+    seen: dict[str, float] = {}
+    for seg in ordered_diar:
+        if seg[0] >= t1:
+            break
+        if seg[2] == main_spk:
+            continue
+        ov = min(t1, seg[1]) - max(t0, seg[0])
+        if ov >= 0.35 or (ov >= 0.25 and ov / max(seg[1] - seg[0], 0.001) >= 0.5):
+            seen.setdefault(seg[2], max(t0, seg[0]))
+    return [spk for spk, _ in sorted(seen.items(), key=lambda x: x[1])]
+
+
 def merge_words_to_turns(
     words: Sequence[WordTiming],
     diar: Sequence[DiarInput],
@@ -725,6 +821,10 @@ def merge_words_to_turns(
             last["end"] = max(last["end"], w["end"])
         else:
             turns.append({"speaker": spk, "start": w["start"], "end": w["end"], "text": txt})
+    if ordered:
+        for turn in turns:
+            if ov := _turn_overlaps(turn, ordered):
+                turn["overlap"] = ov
     return turns
 
 
@@ -786,6 +886,13 @@ def _render_subtitles(turns: Sequence[Turn], multi: bool, fmt: SubtitleFormat) -
     return ("WEBVTT\n\n" if fmt == "vtt" else "") + ("\n\n".join(blocks) + "\n" if blocks else "")
 
 
+def _turn_tag(turn: Turn, multi: bool) -> str:
+    if not (multi and turn["speaker"]):
+        return ""
+    ov = turn.get("overlap")
+    return f" · {turn['speaker']} (+{', '.join(ov)})" if ov else f" · {turn['speaker']}"
+
+
 def _build_artifacts(
     source: MediaSource,
     out_dir: Path,
@@ -831,9 +938,7 @@ def _build_artifacts(
         item
         for t in turns
         for item in (
-            f"**[{format_duration(t['start'])}"
-            + (f" · {t['speaker']}]**" if multi and t["speaker"] else "]**")
-            + f" {t['text']}",
+            f"**[{format_duration(t['start'])}{_turn_tag(t, multi)}]** {t['text']}",
             "",
         )
     ]
