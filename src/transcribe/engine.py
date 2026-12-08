@@ -6,17 +6,105 @@ from threading import Event
 from typing import Any, Callable
 import json
 import math
+import os
+import shutil
 import tempfile
 import time
 import re
 import subprocess
+import wave
 
 GIGAAM_MODELS = ("multilingual_v2", "v4_rnnt", "v4_ctc")
 PARAKEET_MODELS = ("ultra", "v3", "v2")
 ASR_ENGINES = ("auto", "gigaam", "parakeet")
 ASR_MODELS = ("auto", *GIGAAM_MODELS, *PARAKEET_MODELS)
+GIGAAM_PRECISIONS = ("auto", "int8", "fp16")
+
+GIGAAM_INT8_CACHE_ROOT = Path.home() / ".cache" / "transcribe" / "gigaam-int8"
+GIGAAM_REPOS = {
+    "multilingual_v2": "aystream/GigaAM-Multilingual-v2-mlx",
+    "v4_rnnt": "aystream/GigaAM-v4-e2e-rnnt-mlx",
+    "v4_ctc": "aystream/GigaAM-v4-e2e-ctc-mlx",
+}
+GIGAAM_VAD_REPO = "aystream/GigaAM-VAD-mlx"
 
 _GIGAAM_CACHE: dict[tuple[str, str], tuple[Any, Any, Any]] = {}
+
+
+def resolve_gigaam_precision(model: str, precision: str = "auto") -> str:
+    """Resolve effective GigaAM precision ('int8' or 'fp16')."""
+    if precision not in GIGAAM_PRECISIONS:
+        raise EngineError("input", f"неподдерживаемая точность: {precision}")
+    if precision == "auto":
+        return "int8" if model == "multilingual_v2" else "fp16"
+    return precision
+
+
+def _resolve_hf_snapshot(repo_id: str) -> str:
+    """Resolve HuggingFace repo from local cache first, downloading only on cache miss."""
+    from huggingface_hub import snapshot_download
+    try:
+        return snapshot_download(repo_id, local_files_only=True)
+    except Exception:
+        return snapshot_download(repo_id)
+
+
+def _int8_quant_predicate(path: str, mod: Any) -> bool:
+    import mlx.nn as nn
+    if not isinstance(mod, nn.Linear):
+        return False
+    if "language" in path or "head" in path or "joint" in path:
+        return False
+    return mod.weight.shape[-1] % 64 == 0 and mod.weight.shape[-1] >= 256
+
+
+def _ensure_multilingual_int8_dir() -> Path:
+    """Build or reuse pre-quantized INT8 safetensors cache for Multilingual-v2."""
+    target_dir = GIGAAM_INT8_CACHE_ROOT / "multilingual_v2"
+    required = ("weights_int8.safetensors", "tokenizer.model", "config.json")
+    if all((target_dir / name).is_file() and (target_dir / name).stat().st_size > 0 for name in required):
+        return target_dir
+
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx.utils import tree_flatten
+    from huggingface_hub import snapshot_download
+    from gigaam_mlx import load_model
+
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    repo_id = GIGAAM_REPOS["multilingual_v2"]
+
+    def _quantize_from(src_dir: Path) -> None:
+        model, _ = load_model("multilingual_v2", repo_id=str(src_dir), dtype="float16")
+        nn.quantize(model, group_size=64, bits=8, class_predicate=_int8_quant_predicate)
+        mx.eval(model.parameters())
+        staging = target_dir.parent / f".multilingual_v2.{os.getpid()}"
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(parents=True, exist_ok=True)
+        try:
+            mx.save_safetensors(str(staging / "weights_int8.safetensors"), dict(tree_flatten(model.parameters())))
+            shutil.copy2(src_dir / "tokenizer.model", staging / "tokenizer.model")
+            shutil.copy2(src_dir / "config.json", staging / "config.json")
+            if target_dir.exists():
+                shutil.rmtree(target_dir, ignore_errors=True)
+            os.replace(staging, target_dir)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+            del model
+            mx.clear_cache()
+
+    try:
+        local_hf = snapshot_download(repo_id, local_files_only=True)
+    except Exception:
+        local_hf = None
+
+    if local_hf is not None:
+        _quantize_from(Path(local_hf))
+    else:
+        with tempfile.TemporaryDirectory(prefix="gigaam-fp16-") as tmp_dir:
+            dl_dir = snapshot_download(repo_id, local_dir=tmp_dir)
+            _quantize_from(Path(dl_dir))
+    return target_dir
 
 
 def resolve_asr_target(asr_engine: str, asr_model: str, lang: str = "auto") -> tuple[str, str]:
@@ -57,22 +145,151 @@ def _gigaam_language_arg(model: str, lang: str) -> str | None:
     return lang
 
 
-def _load_gigaam_bundle(model_name: str, dtype: str = "float16") -> tuple[Any, Any, Any]:
-    key = (model_name, dtype)
+def _load_gigaam_bundle(model_name: str, precision: str = "auto") -> tuple[Any, Any, Any]:
+    eff_precision = resolve_gigaam_precision(model_name, precision)
+    key = (model_name, eff_precision)
     cached = _GIGAAM_CACHE.get(key)
     if cached is not None:
         return cached
     try:
+        import mlx.core as mx
+        import mlx.nn as nn
+        import sentencepiece as spm
         from gigaam_mlx import load_model, load_vad_model
+        from gigaam_mlx.zapformer import GigaAMMultilingualV2MLX
     except ImportError as exc:
         raise EngineError(
             "asr",
             f"gigaam-mlx не установлен в окружении: {exc}; переустановите transcribe или укажите --engine parakeet",
         ) from exc
-    model, tokenizer = load_model(model_name, dtype=dtype)
-    vad = load_vad_model()
+
+    mx.set_cache_limit(256 * 1024 * 1024)
+    if model_name == "multilingual_v2" and eff_precision == "int8":
+        int8_dir = _ensure_multilingual_int8_dir()
+        model = GigaAMMultilingualV2MLX()
+        nn.quantize(model, group_size=64, bits=8, class_predicate=_int8_quant_predicate)
+        model.load_weights(str(int8_dir / "weights_int8.safetensors"))
+        model.eval()
+        tokenizer = spm.SentencePieceProcessor(model_file=str(int8_dir / "tokenizer.model"))
+    else:
+        snap_dir = _resolve_hf_snapshot(GIGAAM_REPOS[model_name])
+        model, tokenizer = load_model(model_name, repo_id=snap_dir, dtype="float16")
+        if eff_precision == "int8":
+            nn.quantize(model, group_size=64, bits=8, class_predicate=_int8_quant_predicate)
+            mx.eval(model.parameters())
+
+    vad = load_vad_model(repo_id=_resolve_hf_snapshot(GIGAAM_VAD_REPO))
     _GIGAAM_CACHE[key] = (model, tokenizer, vad)
     return model, tokenizer, vad
+
+
+def _read_audio_16k(wav: Path):
+    import numpy as np
+    from gigaam_mlx.audio import SAMPLE_RATE, load_audio
+    try:
+        with wave.open(str(wav), "rb") as wf:
+            if (
+                wf.getnchannels() == 1
+                and wf.getsampwidth() == 2
+                and wf.getframerate() == SAMPLE_RATE
+                and wf.getcomptype() == "NONE"
+            ):
+                return np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+    except (OSError, EOFError, wave.Error):
+        pass
+    return load_audio(str(wav))
+
+
+def _transcribe_gigaam_fast(
+    wav: Path,
+    model: Any,
+    tokenizer: Any,
+    vad: Any,
+    *,
+    language: str | None,
+    batch_size: int,
+) -> list[dict]:
+    import mlx.core as mx
+    import numpy as np
+    from gigaam_mlx.audio import WIN_LENGTH, compute_mel
+    from gigaam_mlx.timestamps import compute_frame_shift, frames_to_words
+    from gigaam_mlx.vad import segment_audio_vad
+
+    audio = _read_audio_16k(wav)
+    chunks = segment_audio_vad(audio, vad)
+    valid_chunks = []
+    for orig_idx, chunk in enumerate(chunks):
+        chunk_audio = audio[chunk["start_sample"]:chunk["end_sample"]]
+        if len(chunk_audio) < WIN_LENGTH or float(np.max(np.abs(chunk_audio))) < 1e-4:
+            continue
+        valid_chunks.append((orig_idx, chunk))
+    if not valid_chunks:
+        return []
+
+    has_lang = getattr(model, "language_embedding", None) is not None
+    encode_kwargs = {"language": language} if (has_lang and language is not None) else {}
+    ordered = sorted(
+        valid_chunks,
+        key=lambda item: item[1]["end_sample"] - item[1]["start_sample"],
+        reverse=True,
+    )
+    completed: list[tuple[int, dict]] = []
+    try:
+        for b_idx, b_start in enumerate(range(0, len(ordered), batch_size)):
+            batch_items = ordered[b_start : b_start + batch_size]
+            prepared: list[tuple[int, dict, np.ndarray]] = []
+            for orig_idx, chunk in batch_items:
+                mel = compute_mel(audio[chunk["start_sample"]:chunk["end_sample"]])
+                if mel.shape[0] > 0:
+                    prepared.append((orig_idx, chunk, mel))
+            if not prepared:
+                continue
+
+            if len(prepared) == 1:
+                orig_idx, chunk, mel = prepared[0]
+                encoded, seq_len = model.encode(mx.array(mel[np.newaxis]), **encode_kwargs)
+                mx.eval(encoded)
+                seq_lens = [int(seq_len)]
+                decoded = [model.decode_with_timestamps(encoded, seq_lens[0])]
+            else:
+                mel_lens = [m.shape[0] for _, _, m in prepared]
+                pad_t = ((max(mel_lens) + 127) // 128) * 128
+                n_mels = prepared[0][2].shape[1]
+                batch_np = np.zeros((len(prepared), pad_t, n_mels), dtype=np.float32)
+                for j, (_, _, m) in enumerate(prepared):
+                    batch_np[j, : m.shape[0], :] = m
+                encoded, out_lens = model.encode(
+                    mx.array(batch_np),
+                    lengths=mx.array(mel_lens, dtype=mx.int32),
+                    **encode_kwargs,
+                )
+                mx.eval(encoded, out_lens)
+                seq_lens = [int(v) for v in out_lens.tolist()]
+                decoded = model.decode_batch(encoded, seq_lens)
+
+            for (orig_idx, chunk, _), (tokens, frames), seq_len in zip(prepared, decoded, seq_lens):
+                text = tokenizer.decode(list(tokens))
+                if not text.strip():
+                    continue
+                chunk_samples = chunk["end_sample"] - chunk["start_sample"]
+                frame_shift = compute_frame_shift(chunk_samples, seq_len)
+                raw_words = frames_to_words(tokenizer, tokens, frames, frame_shift)
+                seg_start = chunk["start_sec"]
+                seg_end = chunk["end_sec"]
+                words = []
+                for w in raw_words:
+                    w_start = max(seg_start, min(round(w["start"] + seg_start, 3), seg_end))
+                    w_end = max(w_start, min(round(w["end"] + seg_start, 3), seg_end))
+                    words.append({"text": w["text"], "start": w_start, "end": w_end})
+                completed.append((orig_idx, {"start": seg_start, "end": seg_end, "text": text, "words": words}))
+
+            if (b_idx + 1) % 4 == 0:
+                mx.clear_cache()
+    finally:
+        mx.clear_cache()
+
+    completed.sort(key=lambda item: item[0])
+    return [seg for _, seg in completed]
 
 def detect_language(text: str) -> str:
     cyr, lat = len(re.findall(r"[А-Яа-яЁё]", text or "")), len(re.findall(r"[A-Za-z]", text or ""))
@@ -116,6 +333,7 @@ class Transcript:
     diar_mode: str | None = None
     diar_status: str = "skipped"
     diar_error: str | None = None
+    precision: str | None = None
 
 
 class FluidAudioEngine:
@@ -123,12 +341,13 @@ class FluidAudioEngine:
 
     def __init__(self, *, binary: Path, model: str = "v3",
                  diar_mode: str = "streaming", asr_engine: str = "parakeet",
-                 gigaam_dtype: str = "float16"):
+                 gigaam_dtype: str = "float16", gigaam_precision: str = "auto"):
         self.binary = binary
         self.model = model
         self.diar_mode = diar_mode
         self.asr_engine = asr_engine
         self.gigaam_dtype = gigaam_dtype
+        self.gigaam_precision = gigaam_precision
 
     def transcribe(self, wav: Path, *, lang: str = "auto",
                    speakers: str = "auto",
@@ -213,36 +432,28 @@ class FluidAudioEngine:
                           engine=engine,
                           asr_s=asr_s, diar_s=diar_s,
                           diar_mode=(self.diar_mode if speakers != "off" else None),
-                          diar_status=diar_status, diar_error=diar_error)
+                          diar_status=diar_status, diar_error=diar_error,
+                          precision=(resolve_gigaam_precision(resolved_model, self.gigaam_precision)
+                                     if resolved_engine == "gigaam" else None))
 
     def _run_gigaam(self, wav: Path, model_name: str, lang: str) -> dict:
-        try:
-            import mlx.core as mx
-            from gigaam_mlx import transcribe_file
-        except ImportError as exc:
-            raise EngineError(
-                "asr",
-                f"gigaam-mlx не установлен в окружении: {exc}; переустановите transcribe или укажите --engine parakeet",
-            ) from exc
-
-        model, tokenizer, vad = _load_gigaam_bundle(model_name, self.gigaam_dtype)
+        eff_precision = resolve_gigaam_precision(model_name, self.gigaam_precision)
+        model, tokenizer, vad = _load_gigaam_bundle(model_name, eff_precision)
         language = _gigaam_language_arg(model_name, lang)
+        batch_size = 12 if eff_precision == "int8" else 16
         try:
-            segments = transcribe_file(
-                str(wav),
-                model=model,
-                tokenizer=tokenizer,
-                dtype=self.gigaam_dtype,
-                verbose=False,
-                batch_size=4,
-                vad=vad,
-                word_timestamps=True,
+            segments = _transcribe_gigaam_fast(
+                wav,
+                model,
+                tokenizer,
+                vad,
                 language=language,
+                batch_size=batch_size,
             )
+        except EngineError:
+            raise
         except Exception as exc:
             raise EngineError("asr", f"gigaam-mlx ошибка распознавания: {exc}") from exc
-        finally:
-            mx.clear_cache()
         return {"segments": segments}
 
     def _run_transcribe(self, wav: Path, lang: str) -> dict:

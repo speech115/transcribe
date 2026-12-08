@@ -8,7 +8,7 @@ import tempfile
 import wave
 from pathlib import Path
 
-from .engine import ASR_ENGINES, ASR_MODELS
+from .engine import ASR_ENGINES, ASR_MODELS, GIGAAM_PRECISIONS
 from .run import DEFAULT_OUT_ROOT, RunError, format_duration, normalize_formats, run
 
 _COMMANDS = frozenset({"doctor", "skill"})
@@ -114,6 +114,8 @@ def main(argv: list[str] | None = None):
                    help="auto (GigaAM для RU/auto, Parakeet для EN) | gigaam | parakeet")
     p.add_argument("--asr-model", default="auto", choices=list(ASR_MODELS),
                    help="auto | multilingual_v2 | v4_rnnt | v4_ctc | ultra | v3 | v2")
+    p.add_argument("--precision", default="auto", choices=list(GIGAAM_PRECISIONS),
+                   help="auto (int8 для multilingual_v2, fp16 для остальных) | int8 | fp16")
     p.add_argument("--keep-tmp", action="store_true")
     p.add_argument("--formats", type=_parse_formats, default=(), metavar="LIST",
                    help="additional subtitle artifacts: srt,vtt")
@@ -144,8 +146,8 @@ def main(argv: list[str] | None = None):
                     out_root=Path(args.out_root) if args.out_root else DEFAULT_OUT_ROOT,
                     speakers=args.speakers, lang=args.lang,
                     diar_mode=args.diar_mode, asr_engine=args.engine, asr_model=args.asr_model,
-                    keep_tmp=args.keep_tmp, formats=args.formats, overwrite=args.overwrite,
-                    on_stage=_stage_progress)
+                    precision=args.precision, keep_tmp=args.keep_tmp, formats=args.formats,
+                    overwrite=args.overwrite, on_stage=_stage_progress)
             if sys.stderr.isatty():
                 print("\r\033[K", end="", file=sys.stderr)
             sys.stdout.write(r.transcript_md.read_text(encoding="utf-8"))

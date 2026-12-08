@@ -119,4 +119,19 @@ def test_cli_passes_engine_and_diar_defaults(monkeypatch, tmp_path):
     cli.main()
     assert seen["asr_engine"] == "auto"
     assert seen["asr_model"] == "auto"
+    assert seen["precision"] == "auto"
     assert seen["diar_mode"] == "offline"
+
+
+def test_cli_passes_precision_override(monkeypatch, tmp_path):
+    seen = {}
+    md = tmp_path / "transcript.md"
+    md.write_text("text")
+    result = RunResult(tmp_path, md, tmp_path / "transcript.json", tmp_path / "manifest.json", 1, 1, "ru")
+    def fake_run(*args, **kwargs):
+        seen.update(kwargs)
+        return result
+    monkeypatch.setattr(cli, "run", fake_run)
+    monkeypatch.setattr(sys, "argv", ["transcribe", "call.m4a", "--precision", "fp16"])
+    cli.main()
+    assert seen["precision"] == "fp16"

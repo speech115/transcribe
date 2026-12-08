@@ -361,3 +361,37 @@ def test_default_out_root_prefers_env_then_config_then_downloads(monkeypatch, tm
 
     monkeypatch.setenv("TRANSCRIBE_OUT_ROOT", "~/EnvRoot")
     assert _default_out_root() == tmp_path / "EnvRoot"
+
+
+def test_run_skips_ffmpeg_when_input_is_16k_mono_wav(monkeypatch, tmp_path):
+    src = tmp_path / "ready.wav"
+    with wave.open(str(src), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\0\0" * 16000)
+
+    fluid = tmp_path / "engine"
+    fluid.write_text("x")
+    monkeypatch.setattr("transcribe.run.FLUID", fluid)
+    monkeypatch.setattr("transcribe.run.shutil.which", lambda tool: "/usr/bin/" + tool)
+    monkeypatch.setattr("transcribe.run._to_wav16k", lambda *a: pytest.fail("ffmpeg must be skipped"))
+
+    seen_wavs = []
+    class FakeEngine:
+        def __init__(self, **kwargs): pass
+        def transcribe(self, wav, **kwargs):
+            seen_wavs.append(wav)
+            return SimpleNamespace(
+                words=[{"start": 0, "end": 1, "text": "тест"}],
+                segments=[], speakers=1, language="ru", engine="fake",
+                asr_s=0.5, diar_s=None, diar_mode=None, diar_status="skipped",
+                diar_error=None, precision="int8",
+            )
+
+    monkeypatch.setattr("transcribe.run.FluidAudioEngine", FakeEngine)
+    res = run(src, out=tmp_path / "out", speakers="off")
+    assert seen_wavs == [src]
+    manifest = json.loads(res.manifest.read_text())
+    assert manifest["timings_s"]["prep_s"] == 0.0
+    assert manifest["asr_precision"] == "int8"
