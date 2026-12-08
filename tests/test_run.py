@@ -23,7 +23,7 @@ from transcribe.run import (
     _build_artifacts,
     _fetch_youtube_audio,
     _hf_snapshot,
-    _parse_diar,
+    _parse_diar_full,
     _parse_words,
     _publish_artifacts,
     _render_subtitles,
@@ -96,12 +96,12 @@ def test_malformed_words_and_diar_raise_run_error(item):
     with pytest.raises(RunError, match="wordTimings"):
         _parse_words([item], "wordTimings")
     with pytest.raises(RunError, match="segments"):
-        _parse_diar({"segments": [{"startTimeSeconds": None}]})
+        _parse_diar_full({"segments": [{"startTimeSeconds": None}]})
 
 
 def test_normalization_orders_words_and_speakers():
     words = _parse_words([(2, 3, "later"), (0, 1, "first")], "words")
-    diar, count = _parse_diar(
+    diar, count, _ = _parse_diar_full(
         {
             "segments": [
                 {"startTimeSeconds": 2, "endTimeSeconds": 3, "speakerId": "b"},
@@ -521,9 +521,82 @@ def test_crosstalk_overlap_markers_in_turns_and_artifacts(tmp_path):
         3.1,
         (tuple(words), GigaAm(lang="ru"), DiarOk(segments=tuple(diar), speakers=2), "ru", 0.4),
         opts=RunOptions(),
-        fmts=(),
         timing=(0.0, 0.0),
     )
     assert n_spk == 2
     assert "**[00:00 · S1 (+S2)]** Привет, как дела?" in artifacts["transcript.md"]
     assert json.loads(artifacts["transcript.json"])["turns"][0]["overlap"] == ["S2"]
+
+
+def test_vocab_and_voiceprint_integration(monkeypatch, tmp_path):
+    voices_path = tmp_path / "voices.json"
+    vocab_path = tmp_path / "vocab.txt"
+    vocab_path.write_text("GBrain = джи брейн\nFluidAudio\n", encoding="utf-8")
+    src = tmp_path / "call.wav"
+    with wave.open(str(src), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\0\0" * 16000)
+    (tmp_path / "engine").write_text("x")
+    monkeypatch.setenv("TRANSCRIBE_VOICES", str(voices_path))
+    monkeypatch.setattr(tr, "FLUID", tmp_path / "engine")
+    monkeypatch.setattr("shutil.which", lambda tool: "/usr/bin/" + tool)
+
+    from transcribe.voices import upsert_voice
+
+    upsert_voice(voices_path, "Серёжа", [1.0, 0.0, 0.0, 0.0])
+
+    seen_cmds = []
+
+    def fake_fluid(cmd, flag, cancel=None):
+        seen_cmds.append(list(cmd))
+        if cmd[1] == "transcribe":
+            return {
+                "language": "en",
+                "wordTimings": [
+                    {"startTime": 0.0, "endTime": 0.2, "word": "джи"},
+                    {"startTime": 0.2, "endTime": 0.4, "word": "брейн"},
+                    {"startTime": 0.5, "endTime": 0.9, "word": "FluidAudi."},
+                ],
+            }
+        return {
+            "segments": [
+                {
+                    "startTimeSeconds": 0.0,
+                    "endTimeSeconds": 0.9,
+                    "speakerId": "spk0",
+                    "qualityScore": 1.0,
+                    "embedding": [0.99, 0.05, 0.0, 0.0],
+                }
+            ]
+        }
+
+    monkeypatch.setattr(tr, "_run_fluid", fake_fluid)
+    res = run(
+        src,
+        out=tmp_path / "out",
+        opts=RunOptions(asr_engine="parakeet", lang="en", vocab=vocab_path),
+    )
+    trans_cmds = [c for c in seen_cmds if c[1] == "transcribe"]
+    assert "--custom-vocab" in trans_cmds[0]
+    manifest = json.loads(res.manifest.read_text(encoding="utf-8"))
+    assert manifest["vocab_terms"] == 2
+    assert "Серёжа" in manifest["speaker_embeddings"]
+    tx = json.loads(res.transcript_json.read_text(encoding="utf-8"))
+    assert [w["text"] for w in tx["words"]] == ["GBrain", "FluidAudio."]
+
+    out_dir = tmp_path / "out"
+    lbl, samples = tr.enroll_voice("Коллега", out_dir, store_path=voices_path)
+    assert lbl == "Серёжа" and samples == 1
+
+    res_no_voice = run(
+        src,
+        out=tmp_path / "out_nv",
+        opts=RunOptions(asr_engine="parakeet", lang="en", no_vocab=True, voices=False),
+    )
+    trans_cmds2 = [c for c in seen_cmds if c[1] == "transcribe"]
+    assert "--custom-vocab" not in trans_cmds2[1]
+    manifest_nv = json.loads(res_no_voice.manifest.read_text(encoding="utf-8"))
+    assert "S1" in manifest_nv["speaker_embeddings"]
+    assert "vocab_terms" not in manifest_nv
