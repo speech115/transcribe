@@ -6,8 +6,8 @@ from random import Random
 from types import SimpleNamespace
 import pytest
 
-from transcribe.run import (RunError, _fetch_youtube_audio, _wav_duration, format_duration,
-                            normalize_formats, safe_folder_name, assign_speaker,
+from transcribe.run import (RunError, _default_out_root, _fetch_youtube_audio, _wav_duration,
+                            format_duration, normalize_formats, safe_folder_name, assign_speaker,
                             merge_words_to_turns, run, _publish_artifacts, _render_subtitles)
 from transcribe.engine import EngineError
 
@@ -324,3 +324,40 @@ def test_subtitles_bound_length_duration_and_preserve_words():
     assert srt.startswith("1\n00:00:00,000 --> ") and "S1: слово" in srt
     assert vtt.startswith("WEBVTT\n\n00:00:00.000 --> ")
     assert srt.count(" --> ") == vtt.count(" --> ") == len(cues)
+
+
+def test_clause_smoothing_suppresses_short_jitter_but_keeps_real_interruptions():
+    words = [
+        {"start": 0.0, "end": 0.3, "text": "Мы"},
+        {"start": 0.35, "end": 0.65, "text": "сегодня"},
+        {"start": 0.70, "end": 0.90, "text": "тут"},       # 1-word 0.2s jitter -> S1
+        {"start": 0.95, "end": 1.40, "text": "говорили."},
+        # Real pause >= 0.35s and >= 3 words interruption by S2
+        {"start": 1.90, "end": 2.20, "text": "Да,"},
+        {"start": 2.25, "end": 2.60, "text": "конечно"},
+        {"start": 2.65, "end": 3.10, "text": "верно."},
+    ]
+    diar = [
+        (0.0, 0.68, "S1", 1.0),
+        (0.68, 0.92, "S2", 1.0),
+        (0.92, 1.50, "S1", 1.0),
+        (1.85, 3.20, "S2", 1.0),
+    ]
+    turns = merge_words_to_turns(words, diar)
+    assert len(turns) == 2
+    assert turns[0]["speaker"] == "S1" and turns[0]["text"] == "Мы сегодня тут говорили."
+    assert turns[1]["speaker"] == "S2" and turns[1]["text"] == "Да, конечно верно."
+
+
+def test_default_out_root_prefers_env_then_config_then_downloads(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("TRANSCRIBE_OUT_ROOT", raising=False)
+    assert _default_out_root() == tmp_path / "Downloads" / "transcripts"
+
+    cfg = tmp_path / ".config" / "transcribe" / "out_root"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text("~/Custom/Transcripts\n", encoding="utf-8")
+    assert _default_out_root() == tmp_path / "Custom" / "Transcripts"
+
+    monkeypatch.setenv("TRANSCRIBE_OUT_ROOT", "~/EnvRoot")
+    assert _default_out_root() == tmp_path / "EnvRoot"

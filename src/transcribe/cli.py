@@ -8,6 +8,7 @@ import tempfile
 import wave
 from pathlib import Path
 
+from .engine import ASR_ENGINES, ASR_MODELS
 from .run import DEFAULT_OUT_ROOT, RunError, format_duration, normalize_formats, run
 
 _COMMANDS = frozenset({"doctor", "skill"})
@@ -34,16 +35,32 @@ def _probe_diarization(binary: Path) -> None:
         FluidAudioEngine(binary=binary)._run_process(wav_path, -1)
 
 
+def _probe_gigaam() -> tuple[bool, bool]:
+    try:
+        import gigaam_mlx  # noqa: F401
+        import mlx.core as mx
+    except ImportError:
+        return False, False
+    try:
+        metal_ok = bool(mx.metal.is_available())
+    except Exception:
+        metal_ok = False
+    return True, metal_ok
+
+
 def _doctor() -> None:
     from .engine import EngineError
     from .run import FLUID
+    gigaam_ok, metal_ok = _probe_gigaam()
     checks = {
         "ffmpeg": bool(shutil.which("ffmpeg")),
         "engine": FLUID.is_file() and bool(shutil.which(str(FLUID))),
+        "gigaam_mlx": gigaam_ok,
+        "mlx_metal": metal_ok,
     }
     for name, value in checks.items():
         print(f"{name}={'ok' if value else 'missing'}")
-    if not all(checks.values()):
+    if not (checks["ffmpeg"] and checks["engine"] and checks["gigaam_mlx"]):
         raise RunError("preflight failed")
     try:
         _probe_diarization(FLUID)
@@ -91,9 +108,12 @@ def main(argv: list[str] | None = None):
     p.add_argument("--out-root", default=None,
                    help=f"корневая папка для default output (default {DEFAULT_OUT_ROOT})")
     p.add_argument("--overwrite", action="store_true", help="разрешить перезапись артефактов в --out")
-    p.add_argument("--diar-mode", default="streaming", choices=["streaming", "offline"],
-                   help="streaming (быстро, ~61x) | offline (точнее DER, медленно)")
-    p.add_argument("--asr-model", default="v3", choices=["v3", "v2"])
+    p.add_argument("--diar-mode", default="offline", choices=["offline", "streaming"],
+                   help="offline (точнее VBx, по умолчанию) | streaming (быстрее)")
+    p.add_argument("--engine", default="auto", choices=list(ASR_ENGINES),
+                   help="auto (GigaAM для RU/auto, Parakeet для EN) | gigaam | parakeet")
+    p.add_argument("--asr-model", default="auto", choices=list(ASR_MODELS),
+                   help="auto | multilingual_v2 | v4_rnnt | v4_ctc | ultra | v3 | v2")
     p.add_argument("--keep-tmp", action="store_true")
     p.add_argument("--formats", type=_parse_formats, default=(), metavar="LIST",
                    help="additional subtitle artifacts: srt,vtt")
@@ -123,7 +143,7 @@ def main(argv: list[str] | None = None):
                     out=Path(args.out) if args.out else None,
                     out_root=Path(args.out_root) if args.out_root else DEFAULT_OUT_ROOT,
                     speakers=args.speakers, lang=args.lang,
-                    diar_mode=args.diar_mode, asr_model=args.asr_model,
+                    diar_mode=args.diar_mode, asr_engine=args.engine, asr_model=args.asr_model,
                     keep_tmp=args.keep_tmp, formats=args.formats, overwrite=args.overwrite,
                     on_stage=_stage_progress)
             if sys.stderr.isatty():

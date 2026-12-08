@@ -3,7 +3,14 @@ from pathlib import Path
 
 import pytest
 
-from transcribe.engine import EngineError, FluidAudioEngine, _normalize_words, _normalize_diar
+from transcribe.engine import (
+    EngineError,
+    FluidAudioEngine,
+    _normalize_diar,
+    _normalize_gigaam_words,
+    _normalize_words,
+    resolve_asr_target,
+)
 
 
 @pytest.mark.parametrize("speakers, mode, expected", [
@@ -114,3 +121,55 @@ def test_normalization_orders_words_and_speakers():
         {"startTimeSeconds": 0, "endTimeSeconds": 1, "speakerId": "a"}]})
     assert [w["text"] for w in words] == ["first", "later"]
     assert count == 2 and [s[2] for s in diar] == ["S1", "S2"]
+
+
+def test_resolve_asr_target_routing():
+    assert resolve_asr_target("auto", "auto", "auto") == ("gigaam", "multilingual_v2")
+    assert resolve_asr_target("auto", "auto", "ru") == ("gigaam", "multilingual_v2")
+    assert resolve_asr_target("auto", "auto", "en") == ("parakeet", "v3")
+    assert resolve_asr_target("auto", "v4_rnnt", "auto") == ("gigaam", "v4_rnnt")
+    assert resolve_asr_target("auto", "ultra", "ru") == ("parakeet", "ultra")
+    assert resolve_asr_target("gigaam", "auto", "en") == ("gigaam", "multilingual_v2")
+    assert resolve_asr_target("parakeet", "auto", "ru") == ("parakeet", "v3")
+    with pytest.raises(EngineError, match="несовместима"):
+        resolve_asr_target("gigaam", "ultra", "ru")
+    with pytest.raises(EngineError, match="несовместима"):
+        resolve_asr_target("parakeet", "v4_rnnt", "ru")
+
+
+def test_gigaam_words_normalization_and_parallel_offline_ane(monkeypatch, tmp_path):
+    engine = FluidAudioEngine(
+        binary=Path("engine"),
+        model="multilingual_v2",
+        diar_mode="offline",
+        asr_engine="gigaam",
+    )
+    seen_diar_kwargs = {}
+
+    def fake_gigaam(wav, model_name, lang):
+        assert model_name == "multilingual_v2"
+        return {
+            "segments": [
+                {"words": [{"start": 1.0, "end": 1.4, "text": "мир"}, {"start": 0.2, "end": 0.8, "text": "Привет,"}]}
+            ]
+        }
+
+    def fake_process(wav, num, **kwargs):
+        seen_diar_kwargs.update(kwargs)
+        return {"segments": [
+            {"startTimeSeconds": 0.0, "endTimeSeconds": 1.0, "speakerId": "a"},
+            {"startTimeSeconds": 1.0, "endTimeSeconds": 2.0, "speakerId": "b"},
+        ]}
+
+    monkeypatch.setattr(engine, "_run_gigaam", fake_gigaam)
+    monkeypatch.setattr(engine, "_run_process", fake_process)
+    tr = engine.transcribe(tmp_path / "in.wav", lang="ru", speakers="auto")
+    assert [w["text"] for w in tr.words] == ["Привет,", "мир"]
+    assert seen_diar_kwargs.get("compute_units") == "ane"
+    assert seen_diar_kwargs.get("cancel") is not None
+    assert tr.engine == "gigaam-mlx-multilingual_v2 + fluidaudio-offline"
+
+
+def test_malformed_gigaam_words_are_engine_errors():
+    with pytest.raises(EngineError, match="gigaam-mlx"):
+        _normalize_gigaam_words({"segments": [{"words": [{"start": 2.0, "end": 1.0, "text": "bad"}]}]})
