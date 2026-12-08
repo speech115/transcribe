@@ -7,7 +7,11 @@ class RunError(Exception):
     pass
 
 
-class WordTiming(TypedDict):
+class _WordOpt(TypedDict, total=False):
+    speaker: str
+
+
+class WordTiming(_WordOpt):
     start: float
     end: float
     text: str
