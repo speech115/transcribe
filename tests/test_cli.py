@@ -147,3 +147,35 @@ def test_probe_gigaam_handles_missing_and_present_modules(monkeypatch):
     monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
     monkeypatch.setitem(sys.modules, "mlx.core", fake_core)
     assert cli._probe_gigaam() == (True, True)
+
+
+def test_voice_subcommands_and_vocab_flags(monkeypatch, capsys, tmp_path):
+    store = tmp_path / "voices.json"
+    vocab = tmp_path / "vocab.txt"
+    vocab.write_text("GBrain\n", encoding="utf-8")
+    monkeypatch.setenv("TRANSCRIBE_VOICES", str(store))
+
+    monkeypatch.setattr(cli, "enroll_voice", lambda *a, **k: ("S1", 1))
+    assert cli.main(["voice", "add", "Серёжа", str(tmp_path), "--speaker", "S1"]) == 0
+    assert "Серёжа <- S1 (1 sample(s))" in capsys.readouterr().out
+
+    from transcribe.voices import upsert_voice
+
+    upsert_voice(store, "Серёжа", [1.0, 0.0])
+    assert cli.main(["voice", "list"]) == 0
+    assert "Серёжа\t1" in capsys.readouterr().out
+
+    assert cli.main(["voice", "remove", "Серёжа"]) == 0
+    assert "removed: Серёжа" in capsys.readouterr().out
+    assert cli.main(["voice", "remove", "Серёжа"]) == 2
+
+    seen = {}
+    md = tmp_path / "transcript.md"
+    md.write_text("ok")
+    res = RunResult(
+        tmp_path, md, tmp_path / "transcript.json", tmp_path / "manifest.json", 1, 1, "ru"
+    )
+    monkeypatch.setattr(cli, "run", lambda *a, **k: seen.update(k) or res)
+    assert cli.main(["call.m4a", "--vocab", str(vocab), "--no-voices"]) == 0
+    assert seen["opts"].vocab == vocab
+    assert seen["opts"].voices is False

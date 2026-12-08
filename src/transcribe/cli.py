@@ -12,7 +12,7 @@ import tempfile
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TypeAlias
+from typing import Literal, TypeAlias, cast
 
 from .run import (
     ASR_ENGINES,
@@ -22,11 +22,13 @@ from .run import (
     StageName,
     assert_never,
     default_out_root,
+    enroll_voice,
     format_duration,
     normalize_formats,
     run,
     run_diarization,
 )
+from .voices import default_voices_path, load_voice_store, remove_voice
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,7 +39,15 @@ class TranscribeCmd:
     opts: RunOptions
 
 
-CliCommand: TypeAlias = Literal["doctor", "skill"] | TranscribeCmd
+@dataclass(frozen=True, slots=True)
+class VoiceCmd:
+    action: Literal["list", "add", "remove"]
+    name: str | None = None
+    source: str | None = None
+    speaker: str | None = None
+
+
+CliCommand: TypeAlias = Literal["doctor", "skill"] | TranscribeCmd | VoiceCmd
 
 
 def _probe_gigaam() -> tuple[bool, bool]:
@@ -80,7 +90,29 @@ def _doctor() -> None:
     print("diarization=ok")
 
 
+def _parse_voice_cmd(args: list[str]) -> VoiceCmd:
+    p = argparse.ArgumentParser(prog="transcribe voice")
+    sub = p.add_subparsers(dest="action", required=True)
+    sub.add_parser("list")
+    add_p = sub.add_parser("add")
+    add_p.add_argument("name")
+    add_p.add_argument("source")
+    add_p.add_argument("--speaker", default=None)
+    rm_p = sub.add_parser("remove")
+    rm_p.add_argument("name")
+    ns = p.parse_args(args)
+    return VoiceCmd(
+        action=cast(Literal["list", "add", "remove"], ns.action),
+        name=getattr(ns, "name", None),
+        source=getattr(ns, "source", None),
+        speaker=getattr(ns, "speaker", None),
+    )
+
+
 def parse_cli(argv: list[str] | None = None) -> CliCommand:
+    raw_args = sys.argv[1:] if argv is None else argv
+    if raw_args and raw_args[0] == "voice":
+        return _parse_voice_cmd(raw_args[1:])
     p = argparse.ArgumentParser(prog="transcribe", description=__doc__)
     p.add_argument("inputs", nargs="*", help="локальные медиафайлы или YouTube-URL")
     p.add_argument("--speakers", default="auto", help="auto | off | N | min-max (2-4, 2+)")
@@ -92,6 +124,9 @@ def parse_cli(argv: list[str] | None = None) -> CliCommand:
     p.add_argument("--out-root", default=None, help=f"корень (default {default_out_root()})")
     p.add_argument("--overwrite", action="store_true", help="перезаписать артефакты в --out")
     p.add_argument("--formats", default=(), metavar="LIST", help="субтитры: srt,vtt")
+    p.add_argument("--vocab", default=None, help="файл словаря терминов")
+    p.add_argument("--no-vocab", action="store_true", help="не использовать словарь")
+    p.add_argument("--no-voices", action="store_true", help="не подставлять имена по голосу")
     args = p.parse_args(argv)
     if args.inputs and args.inputs[0] in ("doctor", "skill"):
         if len(args.inputs) != 1:
@@ -105,7 +140,16 @@ def parse_cli(argv: list[str] | None = None) -> CliCommand:
         fmts = normalize_formats(args.formats)
     except RunError as exc:
         p.error(str(exc))
-    opts = RunOptions(args.speakers, args.lang, args.engine, fmts, args.overwrite)
+    opts = RunOptions(
+        args.speakers,
+        args.lang,
+        args.engine,
+        fmts,
+        args.overwrite,
+        Path(args.vocab) if args.vocab else None,
+        args.no_vocab,
+        not args.no_voices,
+    )
     return TranscribeCmd(
         tuple(args.inputs),
         Path(args.out) if args.out else None,
@@ -151,6 +195,27 @@ def _run_batch(cmd: TranscribeCmd) -> int:
     return 1 if failed else 0
 
 
+def _run_voice_cmd(cmd: VoiceCmd) -> int:
+    store_path = default_voices_path()
+    match cmd.action:
+        case "list":
+            store = load_voice_store(store_path)
+            for name, (_, samples) in sorted(store.items()):
+                print(f"{name}\t{samples}")
+            return 0
+        case "add":
+            assert cmd.name and cmd.source
+            lbl, samples = enroll_voice(cmd.name, cmd.source, cmd.speaker, store_path=store_path)
+            print(f"{cmd.name} <- {lbl} ({samples} sample(s))")
+            return 0
+        case "remove":
+            assert cmd.name
+            if not remove_voice(store_path, cmd.name):
+                raise RunError(f"голос не найден: {cmd.name}")
+            print(f"removed: {cmd.name}")
+            return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     cmd = parse_cli(argv)
     try:
@@ -169,6 +234,8 @@ def main(argv: list[str] | None = None) -> int:
             case "doctor":
                 _doctor()
                 return 0
+            case VoiceCmd():
+                return _run_voice_cmd(cmd)
             case TranscribeCmd():
                 return _run_batch(cmd)
             case _ as unreachable:

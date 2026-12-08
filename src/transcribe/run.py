@@ -22,6 +22,24 @@ from threading import Event
 from typing import Any, Literal, NoReturn, TypeAlias, TypedDict, cast
 from urllib.parse import urlsplit
 
+from . import RunError as RunError
+from . import WordTiming as WordTiming
+from .vocab import (
+    VocabEntry,
+    apply_vocab_to_words,
+    default_vocab_path,
+    load_vocab,
+    write_parakeet_vocab,
+)
+from .voices import (
+    VoiceStore,
+    default_voices_path,
+    extract_speaker_embeddings,
+    load_voice_store,
+    match_speakers,
+    upsert_voice,
+)
+
 AsrEngineName: TypeAlias = Literal["auto", "gigaam", "parakeet"]
 SubtitleFormat: TypeAlias = Literal["srt", "vtt"]
 StageName: TypeAlias = Literal["preparing", "asr", "diar", "writing"]
@@ -151,16 +169,6 @@ def assert_never(value: NoReturn) -> NoReturn:
     raise AssertionError(f"Unexpected variant: {value!r}")
 
 
-class RunError(Exception):
-    pass
-
-
-class WordTiming(TypedDict):
-    start: float
-    end: float
-    text: str
-
-
 class _TurnOpt(TypedDict, total=False):
     overlap: list[str]
 
@@ -204,6 +212,7 @@ class DiarOk:
     segments: tuple[SpeakerSegment, ...] = ()
     speakers: int = 1
     elapsed_s: float = 0.0
+    embeddings: tuple[tuple[str, tuple[float, ...]], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,6 +247,9 @@ class RunOptions:
     asr_engine: str = "auto"
     formats: str | Iterable[str] | None = ()
     overwrite: bool = False
+    vocab: Path | None = None
+    no_vocab: bool = False
+    voices: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -602,7 +614,9 @@ def _parse_words(items: Iterable[tuple[Any, Any, Any]], label: str) -> tuple[Wor
         raise RunError(f"некорректные {label}: {exc}") from exc
 
 
-def _parse_diar(data: dict[str, Any]) -> tuple[tuple[SpeakerSegment, ...], int]:
+def _parse_diar_full(
+    data: dict[str, Any],
+) -> tuple[tuple[SpeakerSegment, ...], int, dict[str, tuple[float, ...]]]:
     try:
         raw = [
             (
@@ -624,10 +638,11 @@ def _parse_diar(data: dict[str, Any]) -> tuple[tuple[SpeakerSegment, ...], int]:
     except (KeyError, TypeError, ValueError, OverflowError) as exc:
         raise RunError(f"некорректные segments: {exc}") from exc
     labels: dict[str | int, str] = {}
-    return tuple(
+    segs = tuple(
         (st, en, labels.setdefault(spk, f"S{len(labels) + 1}"), q)
         for st, en, spk, q in sorted(raw, key=lambda t: t[0])
-    ), len(labels)
+    )
+    return segs, len(labels), extract_speaker_embeddings(data, labels)
 
 
 def _resolve_target(wav: Path, plan: AsrPlan) -> AsrTarget:
@@ -646,14 +661,22 @@ def _resolve_target(wav: Path, plan: AsrPlan) -> AsrTarget:
 
 
 def _run_asr(
-    binary: Path, wav: Path, target: AsrTarget
+    binary: Path,
+    wav: Path,
+    target: AsrTarget,
+    *,
+    vocab_entries: Sequence[VocabEntry] = (),
 ) -> tuple[tuple[WordTiming, ...], str | None]:
     if isinstance(target, GigaAm):
         return _run_gigaam(wav, target.lang), None
     cmd = [str(binary), *["transcribe"], str(wav), *["--word-timestamps", "--model-version", "v3"]]
-    data = _run_fluid(
-        cmd if target.lang == "auto" else [*cmd, "--language", target.lang], "--output-json"
-    )
+    if target.lang != "auto":
+        cmd += ["--language", target.lang]
+    with tempfile.TemporaryDirectory(prefix="transcribe-vocab-") as tmp_dir:
+        if vocab_entries:
+            vpath = write_parakeet_vocab(vocab_entries, Path(tmp_dir) / "vocab.txt")
+            cmd += ["--custom-vocab", str(vpath)]
+        data = _run_fluid(cmd, "--output-json")
     try:
         items = ((w["startTime"], w["endTime"], w["word"]) for w in data["wordTimings"])
     except (KeyError, TypeError) as exc:
@@ -662,11 +685,24 @@ def _run_asr(
     return _parse_words(items, "wordTimings"), lang if isinstance(lang, str) else None
 
 
+def _apply_voice_renames(
+    segs: tuple[SpeakerSegment, ...],
+    centroids: dict[str, tuple[float, ...]],
+    voice_store: VoiceStore,
+) -> tuple[tuple[SpeakerSegment, ...], tuple[tuple[str, tuple[float, ...]], ...]]:
+    renames = match_speakers(centroids, voice_store) if (voice_store and centroids) else {}
+    if renames:
+        segs = tuple((st, en, renames.get(sp, sp), q) for st, en, sp, q in segs)
+    embs = tuple(sorted((renames.get(k, k), v) for k, v in centroids.items()))
+    return segs, embs
+
+
 def _finish_diar(
     speakers: SpeakerSpec,
     run_fn: Callable[[], dict[str, Any]],
     future: Future[dict[str, Any]] | None,
     on_stage: StageCallback | None,
+    voice_store: VoiceStore | None = None,
 ) -> DiarOutcome:
     if speakers == "off":
         return DiarSkipped()
@@ -674,8 +710,11 @@ def _finish_diar(
         on_stage("diar")
     t0 = time.perf_counter()
     try:
-        segs, cnt = _parse_diar(future.result() if future is not None else run_fn())
-        return DiarOk(segments=segs, speakers=cnt, elapsed_s=time.perf_counter() - t0)
+        segs, cnt, centroids = _parse_diar_full(future.result() if future is not None else run_fn())
+        segs, embs = _apply_voice_renames(segs, centroids, voice_store or {})
+        return DiarOk(
+            segments=segs, speakers=cnt, elapsed_s=time.perf_counter() - t0, embeddings=embs
+        )
     except RunError as exc:
         if speakers == "auto":
             return DiarFailed(
@@ -691,6 +730,8 @@ def _transcribe(
     plan: AsrPlan,
     speakers: SpeakerSpec = "auto",
     on_stage: StageCallback | None = None,
+    vocab: Sequence[VocabEntry] = (),
+    voice_store: VoiceStore | None = None,
 ) -> AsrData:
     target = _resolve_target(wav, plan)
     # MLX runs on Metal GPU; keep FluidAudio offline diarizer off-GPU so both overlap cleanly.
@@ -713,11 +754,16 @@ def _transcribe(
             if on_stage:
                 on_stage("asr")
             t0 = time.perf_counter()
-            words, eng_lang = _run_asr(binary, wav, target)
+            raw_words, eng_lang = (
+                _run_asr(binary, wav, target, vocab_entries=vocab)
+                if vocab
+                else _run_asr(binary, wav, target)
+            )
             asr_s = time.perf_counter() - t0
-            if not words:
+            if not raw_words:
                 raise RunError("ASR вернул пустой результат")
-            diar = _finish_diar(speakers, diarize, future, on_stage)
+            words = apply_vocab_to_words(raw_words, vocab)
+            diar = _finish_diar(speakers, diarize, future, on_stage, voice_store=voice_store)
         finally:
             cancel.set()
 
@@ -900,10 +946,11 @@ def _build_artifacts(
     asr: AsrData,
     *,
     opts: RunOptions,
-    fmts: tuple[SubtitleFormat, ...],
     timing: tuple[float, float],
+    vocab_terms: int = 0,
 ) -> tuple[dict[str, str], int, str | None]:
     words, target, diar, lang_out, asr_s = asr
+    fmts = normalize_formats(opts.formats)
     n_spk = max(diar.speakers, 1) if isinstance(diar, DiarOk) else 1
     segs = diar.segments if isinstance(diar, DiarOk) else ()
     diar_err = diar.error if isinstance(diar, DiarFailed) else None
@@ -958,19 +1005,22 @@ def _build_artifacts(
         "diar_s": None if isinstance(diar, DiarSkipped) else round(diar.elapsed_s, 1),
         "total_s": round(time.perf_counter() - timing[1], 1),
     }
-    artifacts["manifest.json"] = json.dumps(
-        {
-            **meta,
-            "out_dir": str(out_dir),
-            "timings_s": timings_s,
-            "asr_engine": target.kind,
-            "words": len(words),
-            "turns": len(turns),
-            "diarization": diar_info,
-        },
-        ensure_ascii=False,
-        indent=2,
-    )
+    manifest_data: dict[str, Any] = {
+        **meta,
+        "out_dir": str(out_dir),
+        "timings_s": timings_s,
+        "asr_engine": target.kind,
+        "words": len(words),
+        "turns": len(turns),
+        "diarization": diar_info,
+    }
+    if isinstance(diar, DiarOk) and diar.embeddings:
+        manifest_data["speaker_embeddings"] = {
+            spk: [round(v, 5) for v in vec] for spk, vec in diar.embeddings
+        }
+    if vocab_terms > 0:
+        manifest_data["vocab_terms"] = vocab_terms
+    artifacts["manifest.json"] = json.dumps(manifest_data, ensure_ascii=False, indent=2)
     return artifacts, n_spk, diar_err
 
 
@@ -1000,6 +1050,74 @@ def _publish_artifacts(out_dir: Path, artifacts: dict[str, str], overwrite: bool
             os.replace(staged / name, out_dir / name)
 
 
+def _resolve_vocab(opts: RunOptions) -> tuple[VocabEntry, ...]:
+    if opts.vocab is not None:
+        return load_vocab(opts.vocab.expanduser())
+    if opts.no_vocab:
+        return ()
+    path = default_vocab_path()
+    return load_vocab(path) if path is not None else ()
+
+
+def _centroid_from_manifest(path: Path, speaker: str | None) -> tuple[str, list[float]]:
+    manifest = path / "manifest.json" if path.is_dir() else path
+    if not manifest.is_file():
+        raise RunError(f"не найден manifest.json: {manifest}")
+    try:
+        data: object = json.loads(manifest.read_text(encoding="utf-8"))
+        embs = (
+            cast(dict[str, Any], data).get("speaker_embeddings") if isinstance(data, dict) else None
+        )
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise RunError(f"не удалось прочитать {manifest}: {exc}") from exc
+    if not isinstance(embs, dict) or not embs:
+        raise RunError(f"в {manifest} нет speaker_embeddings")
+    clean = cast(dict[str, Any], embs)
+    if speaker is not None:
+        if speaker not in clean or not isinstance(clean[speaker], list):
+            raise RunError(f"спикер {speaker} не найден в {manifest}")
+        return speaker, [float(v) for v in clean[speaker]]
+    if len(clean) != 1:
+        raise RunError(f"в {manifest} несколько спикеров ({', '.join(clean)}); укажите --speaker")
+    lbl, vec = next(iter(clean.items()))
+    return str(lbl), [float(v) for v in cast(list[Any], vec)]
+
+
+def _centroid_from_media(path: Path, speaker: str | None) -> tuple[str, tuple[float, ...]]:
+    if not FLUID.is_file():
+        raise RunError(f"не найден движок: {FLUID}")
+    if not shutil.which("ffmpeg"):
+        raise RunError("требуется ffmpeg")
+    with tempfile.TemporaryDirectory(prefix="transcribe-voice-") as tmp_dir:
+        wav, _, _, _ = _prepare_audio(LocalFile(path=path.resolve()), Path(tmp_dir))
+        data = run_diarization(FLUID, wav, 1 if speaker is None else "auto")
+    _, _, centroids = _parse_diar_full(data)
+    if not centroids:
+        raise RunError("в аудио не найдены сегменты речи для извлечения голоса")
+    lbl = speaker or ("S1" if "S1" in centroids else next(iter(centroids)))
+    if lbl not in centroids:
+        raise RunError(f"спикер {lbl} не найден ({', '.join(centroids)})")
+    return lbl, centroids[lbl]
+
+
+def enroll_voice(
+    name: str,
+    source: str | Path,
+    speaker: str | None = None,
+    *,
+    store_path: Path | None = None,
+) -> tuple[str, int]:
+    path = Path(source).expanduser()
+    if path.is_dir() or path.suffix.lower() == ".json":
+        lbl, vec = _centroid_from_manifest(path, speaker)
+    elif path.is_file():
+        lbl, vec = _centroid_from_media(path, speaker)
+    else:
+        raise RunError(f"источник не найден: {source}")
+    samples = upsert_voice(store_path or default_voices_path(), name, vec)
+    return lbl, samples
+
+
 def run(
     input: str | Path,
     *,
@@ -1013,6 +1131,8 @@ def run(
         normalize_formats(opts.formats),
         resolve_asr_plan(opts.asr_engine, opts.lang),
     )
+    vocab_entries = _resolve_vocab(opts)
+    voice_store = load_voice_store(default_voices_path()) if (spk != "off" and opts.voices) else {}
     if (plan.kind != "gigaam" or spk != "off") and not FLUID.is_file():
         raise RunError(f"не найден движок: {FLUID}")
     if not shutil.which("ffmpeg"):
@@ -1043,11 +1163,29 @@ def run(
                 unique_dir(out_root.expanduser().resolve() / safe_folder_name(title, fb)),
                 False,
             )
-        asr = _transcribe(wav, binary=FLUID, plan=plan, speakers=spk, on_stage=on_stage)
+        asr = (
+            _transcribe(
+                wav,
+                binary=FLUID,
+                plan=plan,
+                speakers=spk,
+                on_stage=on_stage,
+                vocab=vocab_entries,
+                voice_store=voice_store,
+            )
+            if (vocab_entries or voice_store)
+            else _transcribe(wav, binary=FLUID, plan=plan, speakers=spk, on_stage=on_stage)
+        )
         if on_stage:
             on_stage("writing")
         artifacts, n_spk, diar_err = _build_artifacts(
-            source, out_dir, duration, asr, opts=opts, fmts=fmts, timing=(prep_s, total_t0)
+            source,
+            out_dir,
+            duration,
+            asr,
+            opts=opts,
+            timing=(prep_s, total_t0),
+            vocab_terms=len(vocab_entries),
         )
         _publish_artifacts(out_dir, artifacts, eff_ov)
     return RunResult(
