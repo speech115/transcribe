@@ -179,3 +179,7 @@ def test_voice_subcommands_and_vocab_flags(monkeypatch, capsys, tmp_path):
     assert cli.main(["call.m4a", "--vocab", str(vocab), "--no-voices"]) == 0
     assert seen["opts"].vocab == vocab
     assert seen["opts"].voices is False
+
+    assert cli.main(["call.m4a", "--channels", "split", "--denoise"]) == 0
+    assert seen["opts"].channels == "split"
+    assert seen["opts"].denoise is True

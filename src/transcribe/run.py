@@ -41,6 +41,7 @@ from .voices import (
 )
 
 AsrEngineName: TypeAlias = Literal["auto", "gigaam", "parakeet"]
+ChannelMode: TypeAlias = Literal["auto", "mono", "split"]
 SubtitleFormat: TypeAlias = Literal["srt", "vtt"]
 StageName: TypeAlias = Literal["preparing", "asr", "diar", "writing"]
 StageCallback: TypeAlias = Callable[[StageName], None]
@@ -58,6 +59,8 @@ DiarInput: TypeAlias = SpeakerSegment | tuple[float, float, str]
 DetectedLang: TypeAlias = Literal["ru", "en", "mixed", "auto"]
 
 ASR_ENGINES: tuple[AsrEngineName, ...] = ("auto", "gigaam", "parakeet")
+CHANNELS: tuple[ChannelMode, ...] = ("auto", "mono", "split")
+DENOISE_FILTER = "highpass=f=75,afftdn,dynaudnorm"
 ARTIFACT_NAMES = (
     "transcript.md",
     "transcript.json",
@@ -250,6 +253,17 @@ class RunOptions:
     vocab: Path | None = None
     no_vocab: bool = False
     voices: bool = True
+    channels: ChannelMode = "auto"
+    denoise: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedAudio:
+    left_wav: Path
+    right_wav: Path | None
+    title: str
+    prep_s: float
+    duration: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -887,6 +901,96 @@ def _fetch_youtube_audio(url: str, workdir: Path) -> tuple[Path, str]:
     )
 
 
+def _probe_channel_count(src: Path) -> int:
+    if src.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(src), "rb") as wf:
+                return wf.getnchannels()
+        except (OSError, EOFError, wave.Error):
+            pass
+    if shutil.which("ffprobe"):
+        try:
+            out = _run_cmd(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a:0",
+                    "-show_entries",
+                    "stream=channels",
+                    "-of",
+                    "default=nw=1:nk=1",
+                    str(src),
+                ],
+                "ffprobe",
+            )
+            return max(1, int(out.strip().splitlines()[0]))
+        except (RunError, IndexError, ValueError):
+            return 1
+    return 1
+
+
+def _frame_stereo_stats(
+    pcm: array[int], start: int, end: int
+) -> tuple[float, float, float, float, float]:
+    sll = srr = slr = 0.0
+    n = (end - start) // 2
+    for i in range(start, end, 2):
+        lv, rv = float(pcm[i]), float(pcm[i + 1])
+        sll += lv * lv
+        srr += rv * rv
+        slr += lv * rv
+    return math.sqrt(sll / n), math.sqrt(srr / n), sll, srr, slr
+
+
+def _is_independent_stereo(stereo_wav: Path) -> bool:
+    try:
+        with wave.open(str(stereo_wav), "rb") as wf:
+            if wf.getnchannels() != 2 or wf.getsampwidth() != 2:
+                return False
+            pcm = array("h", wf.readframes(wf.getframerate() * 30))
+    except (OSError, EOFError, wave.Error):
+        return False
+    if sys.byteorder != "little":
+        pcm.byteswap()
+    step = 3200
+    active = left_dom = right_dom = 0
+    tot_ll = tot_rr = tot_lr = 0.0
+    for pos in range(0, len(pcm) - step + 1, step):
+        rms_l, rms_r, sll, srr, slr = _frame_stereo_stats(pcm, pos, pos + step)
+        if rms_l <= 400.0 and rms_r <= 400.0:
+            continue
+        active += 1
+        left_dom += rms_l > 3.0 * rms_r and rms_l > 400.0
+        right_dom += rms_r > 3.0 * rms_l and rms_r > 400.0
+        tot_ll, tot_rr, tot_lr = tot_ll + sll, tot_rr + srr, tot_lr + slr
+    if active < 4 or tot_ll <= 0.0 or tot_rr <= 0.0:
+        return False
+    corr = tot_lr / math.sqrt(tot_ll * tot_rr)
+    return abs(corr) < 0.25 and left_dom / active >= 0.05 and right_dom / active >= 0.05
+
+
+def _ffmpeg_extract(
+    src: Path, out: Path, *, ac: int, af: str | None = None, limit_s: int = 0
+) -> None:
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    if limit_s > 0:
+        cmd += ["-t", str(limit_s)]
+    cmd += ["-i", str(src), "-ar", "16000", "-ac", str(ac)]
+    if af:
+        cmd += ["-af", af]
+    _run_cmd([*cmd, str(out)], "ffmpeg")
+
+
+def _wav_duration(wav: Path) -> float:
+    try:
+        with wave.open(str(wav), "rb") as wf:
+            return wf.getnframes() / wf.getframerate()
+    except (OSError, EOFError, wave.Error, ZeroDivisionError) as exc:
+        raise RunError(f"не удалось прочитать WAV {wav}: {exc}") from exc
+
+
 def _prepare_audio(source: MediaSource, workdir: Path) -> tuple[Path, str, float, float]:
     src, title = (
         _fetch_youtube_audio(source.url, workdir)
@@ -897,21 +1001,62 @@ def _prepare_audio(source: MediaSource, workdir: Path) -> tuple[Path, str, float
         wav, prep_s = src, 0.0
     else:
         wav, t0 = workdir / "audio_16k.wav", time.perf_counter()
-        _run_cmd(
-            [
-                *["ffmpeg", "-y", "-loglevel", "error", "-i"],
-                str(src),
-                *["-ar", "16000", "-ac", "1"],
-                str(wav),
-            ],
-            "ffmpeg",
-        )
+        _ffmpeg_extract(src, wav, ac=1)
         prep_s = round(time.perf_counter() - t0, 1)
-    try:
-        with wave.open(str(wav), "rb") as wf:
-            return wav, title, prep_s, wf.getnframes() / wf.getframerate()
-    except (OSError, EOFError, wave.Error, ZeroDivisionError) as exc:
-        raise RunError(f"не удалось прочитать WAV {wav}: {exc}") from exc
+    return wav, title, prep_s, _wav_duration(wav)
+
+
+def _should_split(src: Path, mode: ChannelMode, workdir: Path, is_youtube: bool) -> bool:
+    if mode == "mono" or (mode == "auto" and is_youtube):
+        return False
+    ch = _probe_channel_count(src)
+    if mode == "split":
+        if ch != 2:
+            raise RunError("--channels split требует 2-канальное стерео-аудио")
+        return True
+    if ch != 2:
+        return False
+    probe = workdir / "stereo_probe.wav"
+    _ffmpeg_extract(src, probe, ac=2, limit_s=30)
+    return _is_independent_stereo(probe)
+
+
+def _prepare_media(
+    source: MediaSource, workdir: Path, *, channels: ChannelMode, denoise: bool
+) -> PreparedAudio:
+    if channels == "mono" and not denoise:
+        wav, title, prep_s, dur = _prepare_audio(source, workdir)
+        return PreparedAudio(wav, None, title, prep_s, dur)
+    src, title = (
+        _fetch_youtube_audio(source.url, workdir)
+        if isinstance(source, YouTubeUrl)
+        else (source.path, source.path.stem)
+    )
+    t0 = time.perf_counter()
+    if (
+        channels == "auto"
+        and not denoise
+        and isinstance(source, LocalFile)
+        and is_wav16k_mono_pcm(src)
+    ):
+        wav, _, prep_s, dur = _prepare_audio(source, workdir)
+        return PreparedAudio(wav, None, title, prep_s, dur)
+    if _should_split(src, channels, workdir, isinstance(source, YouTubeUrl)):
+        left, right = workdir / "ch0.wav", workdir / "ch1.wav"
+        suf = f",{DENOISE_FILTER}" if denoise else ""
+        _ffmpeg_extract(src, left, ac=1, af=f"pan=mono|c0=c0{suf}")
+        _ffmpeg_extract(src, right, ac=1, af=f"pan=mono|c0=c1{suf}")
+        return PreparedAudio(
+            left, right, title, round(time.perf_counter() - t0, 1), _wav_duration(left)
+        )
+    if not denoise:
+        wav, title2, prep_s, dur = _prepare_audio(
+            LocalFile(path=src) if isinstance(source, LocalFile) else source, workdir
+        )
+        return PreparedAudio(wav, None, title2, prep_s, dur)
+    wav = workdir / "audio_16k.wav"
+    _ffmpeg_extract(src, wav, ac=1, af=DENOISE_FILTER)
+    return PreparedAudio(wav, None, title, round(time.perf_counter() - t0, 1), _wav_duration(wav))
 
 
 def _render_subtitles(turns: Sequence[Turn], multi: bool, fmt: SubtitleFormat) -> str:
@@ -937,6 +1082,124 @@ def _turn_tag(turn: Turn, multi: bool) -> str:
         return ""
     ov = turn.get("overlap")
     return f" · {turn['speaker']} (+{', '.join(ov)})" if ov else f" · {turn['speaker']}"
+
+
+def _words_to_channel_segs(words: Sequence[WordTiming], label: str) -> tuple[SpeakerSegment, ...]:
+    if not words:
+        return ()
+    spans: list[tuple[float, float]] = []
+    for w in words:
+        if spans and w["start"] - spans[-1][1] <= 1.5:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], w["end"]))
+        else:
+            spans.append((w["start"], w["end"]))
+    return tuple((st, en, label, 1.0) for st, en in spans)
+
+
+def _rename_right_label(label: str) -> str:
+    if m := re.fullmatch(r"S([0-9]+)", label):
+        return f"CH{int(m.group(1)) + 1}"
+    return label
+
+
+def _split_left_identity(
+    binary: Path,
+    left_wav: Path,
+    words_l: Sequence[WordTiming],
+    speakers: SpeakerSpec,
+    voice_store: VoiceStore,
+) -> tuple[tuple[SpeakerSegment, ...], tuple[tuple[str, tuple[float, ...]], ...], float]:
+    if speakers != "off" and voice_store and FLUID.is_file() and words_l:
+        out = _finish_diar(
+            "auto",
+            lambda: run_diarization(binary, left_wav, 1, compute_units="ane"),
+            None,
+            None,
+            voice_store=voice_store,
+        )
+        if isinstance(out, DiarOk) and out.segments:
+            matched = next((s[2] for s in out.segments if s[2] != "S1"), None)
+            if matched is not None:
+                segs = tuple((st, en, matched, q) for st, en, _, q in out.segments)
+                embs = tuple((matched if k == "S1" else k, v) for k, v in out.embeddings)
+                return segs, embs, out.elapsed_s
+    return _words_to_channel_segs(words_l, "CH1"), (), 0.0
+
+
+def _split_right_identity(
+    binary: Path,
+    right_wav: Path,
+    words_r: Sequence[WordTiming],
+    speakers: SpeakerSpec,
+    voice_store: VoiceStore,
+) -> tuple[tuple[SpeakerSegment, ...], tuple[tuple[str, tuple[float, ...]], ...], float]:
+    if speakers != "off" and words_r:
+        r_spk: Literal["auto"] | int | SpeakerRange = (
+            max(speakers - 1, 1) if isinstance(speakers, int) else "auto"
+        )
+        out = _finish_diar(
+            "auto",
+            lambda: run_diarization(binary, right_wav, r_spk, compute_units="ane"),
+            None,
+            None,
+            voice_store=voice_store,
+        )
+        if isinstance(out, DiarOk) and out.segments:
+            segs = tuple((st, en, _rename_right_label(sp), q) for st, en, sp, q in out.segments)
+            embs = tuple((_rename_right_label(k), v) for k, v in out.embeddings)
+            return segs, embs, out.elapsed_s
+    return _words_to_channel_segs(words_r, "CH2"), (), 0.0
+
+
+def _transcribe_split(
+    channels_wav: tuple[Path, Path],
+    *,
+    binary: Path,
+    plan: AsrPlan,
+    speakers: SpeakerSpec = "auto",
+    on_stage: StageCallback | None = None,
+    vocab: Sequence[VocabEntry] = (),
+    voice_store: VoiceStore | None = None,
+) -> AsrData:
+    left_wav, right_wav = channels_wav
+    if on_stage:
+        on_stage("asr")
+    t0 = time.perf_counter()
+    t_l, t_r = _resolve_target(left_wav, plan), _resolve_target(right_wav, plan)
+    raw_l, eng_l = _run_asr(binary, left_wav, t_l, vocab_entries=vocab)
+    raw_r, eng_r = _run_asr(binary, right_wav, t_r, vocab_entries=vocab)
+    asr_s = time.perf_counter() - t0
+    words_l = apply_vocab_to_words(raw_l, vocab)
+    words_r = apply_vocab_to_words(raw_r, vocab)
+    words = tuple(sorted((*words_l, *words_r), key=lambda w: w["start"]))
+    if not words:
+        raise RunError("ASR вернул пустой результат")
+    if on_stage and speakers != "off":
+        on_stage("diar")
+    store = voice_store or {}
+    segs_l, embs_l, d_l = _split_left_identity(binary, left_wav, words_l, speakers, store)
+    segs_r, embs_r, d_r = _split_right_identity(binary, right_wav, words_r, speakers, store)
+    all_segs = tuple(sorted((*segs_l, *segs_r), key=lambda s: s[0]))
+    if speakers == "off":
+        diar: DiarOutcome = DiarOk(
+            segments=all_segs, speakers=len({s[2] for s in all_segs}), elapsed_s=0.0
+        )
+    else:
+        embs = tuple(sorted({**dict(embs_l), **dict(embs_r)}.items()))
+        diar = DiarOk(
+            segments=all_segs,
+            speakers=len({s[2] for s in all_segs}),
+            elapsed_s=d_l + d_r,
+            embeddings=embs,
+        )
+    primary = t_l if len(words_l) >= len(words_r) else t_r
+    eng_hint = eng_l if len(words_l) >= len(words_r) else eng_r
+    fallback = (
+        eng_hint
+        if (eng_hint and eng_hint.lower() != "auto")
+        else detect_language(" ".join(w["text"] for w in words))
+    )
+    return words, primary, diar, primary.lang if primary.lang != "auto" else fallback, asr_s
 
 
 def _build_artifacts(
@@ -1020,6 +1283,10 @@ def _build_artifacts(
         }
     if vocab_terms > 0:
         manifest_data["vocab_terms"] = vocab_terms
+    if opts.channels == "split":
+        manifest_data["channels"] = "split"
+    if opts.denoise:
+        manifest_data["denoise"] = True
     artifacts["manifest.json"] = json.dumps(manifest_data, ensure_ascii=False, indent=2)
     return artifacts, n_spk, diar_err
 
@@ -1118,6 +1385,27 @@ def enroll_voice(
     return lbl, samples
 
 
+def _run_mono_asr(
+    wav: Path,
+    plan: AsrPlan,
+    spk: SpeakerSpec,
+    on_stage: StageCallback | None,
+    vocab_entries: Sequence[VocabEntry],
+    voice_store: VoiceStore,
+) -> AsrData:
+    if vocab_entries or voice_store:
+        return _transcribe(
+            wav,
+            binary=FLUID,
+            plan=plan,
+            speakers=spk,
+            on_stage=on_stage,
+            vocab=vocab_entries,
+            voice_store=voice_store,
+        )
+    return _transcribe(wav, binary=FLUID, plan=plan, speakers=spk, on_stage=on_stage)
+
+
 def run(
     input: str | Path,
     *,
@@ -1153,19 +1441,19 @@ def run(
         total_t0 = time.perf_counter()
         if on_stage:
             on_stage("preparing")
-        wav, title, prep_s, duration = _prepare_audio(source, Path(tmp_dir))
+        media = _prepare_media(source, Path(tmp_dir), channels=opts.channels, denoise=opts.denoise)
         if fixed is not None:
             out_dir, eff_ov = fixed, opts.overwrite
         else:
             assert out_root is not None
             fb = "youtube" if isinstance(source, YouTubeUrl) else "transcript"
             out_dir, eff_ov = (
-                unique_dir(out_root.expanduser().resolve() / safe_folder_name(title, fb)),
+                unique_dir(out_root.expanduser().resolve() / safe_folder_name(media.title, fb)),
                 False,
             )
         asr = (
-            _transcribe(
-                wav,
+            _transcribe_split(
+                (media.left_wav, media.right_wav),
                 binary=FLUID,
                 plan=plan,
                 speakers=spk,
@@ -1173,18 +1461,34 @@ def run(
                 vocab=vocab_entries,
                 voice_store=voice_store,
             )
-            if (vocab_entries or voice_store)
-            else _transcribe(wav, binary=FLUID, plan=plan, speakers=spk, on_stage=on_stage)
+            if media.right_wav is not None
+            else _run_mono_asr(media.left_wav, plan, spk, on_stage, vocab_entries, voice_store)
         )
         if on_stage:
             on_stage("writing")
+        eff_opts = (
+            RunOptions(
+                opts.speakers,
+                opts.lang,
+                opts.asr_engine,
+                opts.formats,
+                opts.overwrite,
+                opts.vocab,
+                opts.no_vocab,
+                opts.voices,
+                "split" if media.right_wav is not None else "mono",
+                opts.denoise,
+            )
+            if opts.channels == "auto"
+            else opts
+        )
         artifacts, n_spk, diar_err = _build_artifacts(
             source,
             out_dir,
-            duration,
+            media.duration,
             asr,
-            opts=opts,
-            timing=(prep_s, total_t0),
+            opts=eff_opts,
+            timing=(media.prep_s, total_t0),
             vocab_terms=len(vocab_entries),
         )
         _publish_artifacts(out_dir, artifacts, eff_ov)
@@ -1194,7 +1498,7 @@ def run(
         transcript_json=out_dir / "transcript.json",
         manifest=out_dir / "manifest.json",
         speakers=n_spk,
-        duration_s=duration,
+        duration_s=media.duration,
         language=asr[3],
         subtitle_paths=tuple(out_dir / f"transcript.{f}" for f in fmts),
         diar_error=diar_err,
