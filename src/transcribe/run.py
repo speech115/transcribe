@@ -847,6 +847,52 @@ def _turn_overlaps(turn: Turn, ordered_diar: Sequence[DiarInput]) -> list[str]:
     return [spk for spk, _ in sorted(seen.items(), key=lambda x: x[1])]
 
 
+def _assign_mono_speakers(
+    words: Sequence[WordTiming], ordered: Sequence[DiarInput]
+) -> list[str | None]:
+    candidates: list[DiarInput] = []
+    word_speakers: list[str | None] = []
+    cursor = 0
+    for w in words:
+        while cursor < len(ordered) and ordered[cursor][0] <= w["end"] + 5.0:
+            candidates.append(ordered[cursor])
+            cursor += 1
+        candidates = [s for s in candidates if s[1] >= w["start"] - 5.0]
+        word_speakers.append(assign_speaker(w["start"], w["end"], candidates, 5.0))
+    return _smooth_speakers(words, word_speakers) if ordered else word_speakers
+
+
+def _append_turn(
+    turns: list[Turn],
+    w: WordTiming,
+    spk: str | None,
+    limits: tuple[float, int, float],
+) -> None:
+    max_gap, max_chars, max_duration = limits
+    txt, last = w["text"].strip(), turns[-1] if turns else None
+    if (
+        last is not None
+        and last["speaker"] == spk
+        and w["start"] - last["end"] <= max_gap
+        and len(last["text"]) + 1 + len(txt) <= max_chars
+        and w["end"] - last["start"] <= max_duration
+    ):
+        last["text"] += " " + txt
+        last["end"] = max(last["end"], w["end"])
+    else:
+        turns.append({"speaker": spk, "start": w["start"], "end": w["end"], "text": txt})
+
+
+def _turns_from_tagged_words(
+    words: Sequence[WordTiming], limits: tuple[float, int, float]
+) -> list[Turn]:
+    by_spk: dict[str | None, list[Turn]] = {}
+    for w in words:
+        spk = w.get("speaker")
+        _append_turn(by_spk.setdefault(spk, []), w, spk, limits)
+    return sorted((t for grp in by_spk.values() for t in grp), key=lambda t: (t["start"], t["end"]))
+
+
 def merge_words_to_turns(
     words: Sequence[WordTiming],
     diar: Sequence[DiarInput],
@@ -856,31 +902,14 @@ def merge_words_to_turns(
 ) -> list[Turn]:
     if not words:
         return []
-    candidates: list[DiarInput] = []
-    word_speakers: list[str | None] = []
-    cursor, ordered = 0, sorted(diar, key=lambda s: s[0])
-    for w in words:
-        while cursor < len(ordered) and ordered[cursor][0] <= w["end"] + 5.0:
-            candidates.append(ordered[cursor])
-            cursor += 1
-        candidates = [s for s in candidates if s[1] >= w["start"] - 5.0]
-        word_speakers.append(assign_speaker(w["start"], w["end"], candidates, 5.0))
-    if ordered:
-        word_speakers = _smooth_speakers(words, word_speakers)
-    turns: list[Turn] = []
-    for w, spk in zip(words, word_speakers, strict=True):
-        txt, last = w["text"].strip(), turns[-1] if turns else None
-        if (
-            last is not None
-            and last["speaker"] == spk
-            and w["start"] - last["end"] <= max_gap
-            and len(last["text"]) + 1 + len(txt) <= max_chars
-            and w["end"] - last["start"] <= max_duration
-        ):
-            last["text"] += " " + txt
-            last["end"] = max(last["end"], w["end"])
-        else:
-            turns.append({"speaker": spk, "start": w["start"], "end": w["end"], "text": txt})
+    ordered = sorted(diar, key=lambda s: s[0])
+    limits = (max_gap, max_chars, max_duration)
+    if any("speaker" in w for w in words):
+        turns = _turns_from_tagged_words(words, limits)
+    else:
+        turns: list[Turn] = []
+        for w, spk in zip(words, _assign_mono_speakers(words, ordered), strict=True):
+            _append_turn(turns, w, spk, limits)
     if ordered:
         for turn in turns:
             if ov := _turn_overlaps(turn, ordered):
@@ -1151,6 +1180,19 @@ def _split_right_identity(
     return _words_to_channel_segs(words_r, "CH2"), (), 0.0
 
 
+def _tag_channel_words(
+    words: Sequence[WordTiming], segs: Sequence[SpeakerSegment], fallback: str
+) -> tuple[WordTiming, ...]:
+    if not words:
+        return ()
+    distinct = {s[2] for s in segs}
+    if len(distinct) <= 1:
+        label = next(iter(distinct), fallback)
+        return tuple({**w, "speaker": label} for w in words)
+    assigned = _assign_mono_speakers(words, sorted(segs, key=lambda s: s[0]))
+    return tuple({**w, "speaker": spk or fallback} for w, spk in zip(words, assigned, strict=True))
+
+
 def _transcribe_split(
     channels_wav: tuple[Path, Path],
     *,
@@ -1171,14 +1213,16 @@ def _transcribe_split(
     asr_s = time.perf_counter() - t0
     words_l = apply_vocab_to_words(raw_l, vocab)
     words_r = apply_vocab_to_words(raw_r, vocab)
-    words = tuple(sorted((*words_l, *words_r), key=lambda w: w["start"]))
-    if not words:
+    if not (words_l or words_r):
         raise RunError("ASR вернул пустой результат")
     if on_stage and speakers != "off":
         on_stage("diar")
     store = voice_store or {}
     segs_l, embs_l, d_l = _split_left_identity(binary, left_wav, words_l, speakers, store)
     segs_r, embs_r, d_r = _split_right_identity(binary, right_wav, words_r, speakers, store)
+    tagged_l = _tag_channel_words(words_l, segs_l, "CH1")
+    tagged_r = _tag_channel_words(words_r, segs_r, "CH2")
+    words = tuple(sorted((*tagged_l, *tagged_r), key=lambda w: w["start"]))
     all_segs = tuple(sorted((*segs_l, *segs_r), key=lambda s: s[0]))
     if speakers == "off":
         diar: DiarOutcome = DiarOk(

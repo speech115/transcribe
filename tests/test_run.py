@@ -692,17 +692,25 @@ def test_channels_split_and_denoise(monkeypatch, tmp_path):
         lambda binary, wav, target, vocab_entries=(): (
             (
                 (
-                    {"start": 0.0, "end": 1.5, "text": "Левый"},
-                    {"start": 1.6, "end": 2.4, "text": "тут."},
+                    {"start": 0.0, "end": 0.8, "text": "Левый"},
+                    {"start": 1.0, "end": 1.5, "text": "говорит"},
+                    {"start": 1.8, "end": 2.4, "text": "дальше."},
                 )
                 if wav == left
-                else ({"start": 1.0, "end": 2.8, "text": "Правый перебил."},)
+                else (
+                    {"start": 0.9, "end": 1.3, "text": "Правый"},
+                    {"start": 1.4, "end": 2.8, "text": "перебил."},
+                )
             ),
             None,
         ),
     )
     res_split = run(src, out=tmp_path / "split", opts=RunOptions(speakers="off", channels="auto"))
     md = res_split.transcript_md.read_text(encoding="utf-8")
+    tx = json.loads(res_split.transcript_json.read_text(encoding="utf-8"))
     man = json.loads(res_split.manifest.read_text(encoding="utf-8"))
     assert man["channels"] == "split" and man["speakers"] == 2
-    assert "CH1 (+CH2)" in md and "Правый перебил." in md
+    assert "**[00:00 · CH1 (+CH2)]** Левый говорит дальше." in md
+    assert "**[00:01 · CH2 (+CH1)]** Правый перебил." in md
+    assert tx["turns"][0]["overlap"] == ["CH2"]
+    assert tx["turns"][1]["overlap"] == ["CH1"]
