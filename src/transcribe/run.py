@@ -1,48 +1,208 @@
+from __future__ import annotations
+
+import importlib
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import wave
-import sys
-from datetime import datetime, timezone
+from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Callable
+from datetime import datetime, timezone
+from itertools import groupby
 from pathlib import Path
+from threading import Event
+from typing import Any, Literal, NoReturn, TypeAlias, TypedDict, cast
 from urllib.parse import urlsplit
 
-from .engine import EngineError, FluidAudioEngine, GIGAAM_PRECISIONS, parse_speakers, resolve_asr_target
+AsrEngineName: TypeAlias = Literal["auto", "gigaam", "parakeet"]
+SubtitleFormat: TypeAlias = Literal["srt", "vtt"]
+StageName: TypeAlias = Literal["preparing", "asr", "diar", "writing"]
+StageCallback: TypeAlias = Callable[[StageName], None]
+SpeakerSpec: TypeAlias = Literal["off", "auto"] | int
+SpeakerSegment: TypeAlias = tuple[float, float, str, float]
+DiarInput: TypeAlias = SpeakerSegment | tuple[float, float, str]
+DetectedLang: TypeAlias = Literal["ru", "en", "mixed", "auto"]
 
-BAD_PATH_CHARS_RE = re.compile(r"[\x00-\x1f/:]+")
-ARTIFACT_NAMES = ("transcript.md", "transcript.json", "manifest.json", "transcript.srt", "transcript.vtt")
+ASR_ENGINES: tuple[AsrEngineName, ...] = ("auto", "gigaam", "parakeet")
+ARTIFACT_NAMES = (
+    "transcript.md",
+    "transcript.json",
+    "manifest.json",
+    "transcript.srt",
+    "transcript.vtt",
+)
+_REPO_FLUID = Path(__file__).resolve().parents[2] / "vendor/fluidaudiocli"
+FLUID = (
+    _REPO_FLUID
+    if _REPO_FLUID.exists()
+    else Path(sys.prefix) / "share/transcribe/vendor/fluidaudiocli"
+)
+GIGAAM_INT8_CACHE_ROOT = Path.home() / ".cache/transcribe/gigaam-int8"
+GIGAAM_REPO, GIGAAM_VAD_REPO = "aystream/GigaAM-Multilingual-v2-mlx", "aystream/GigaAM-VAD-mlx"
+_gigaam_cache: list[tuple[Any, Any, Any]] = []
+_EN_STOPWORDS = frozenset(
+    [
+        "the",
+        "be",
+        "to",
+        "of",
+        "and",
+        "a",
+        "in",
+        "that",
+        "have",
+        "i",
+        "it",
+        "for",
+        "not",
+        "on",
+        "with",
+        "he",
+        "as",
+        "you",
+        "do",
+        "at",
+        "this",
+        "but",
+        "his",
+        "by",
+        "from",
+        "they",
+        "we",
+        "say",
+        "her",
+        "she",
+        "or",
+        "an",
+        "will",
+        "my",
+        "one",
+        "all",
+        "would",
+        "there",
+        "their",
+        "what",
+        "so",
+        "up",
+        "out",
+        "if",
+        "about",
+        "who",
+        "get",
+        "which",
+        "go",
+        "me",
+        "is",
+        "are",
+        "was",
+        "were",
+        "can",
+        "your",
+        "has",
+        "had",
+        "no",
+        "yes",
+    ]
+)
 
 
-def safe_folder_name(name: str, fallback: str = "transcript") -> str:
-    clean = BAD_PATH_CHARS_RE.sub(" - ", name or "")
-    clean = re.sub(r"\s+", " ", clean).strip(" .-_")
-    return clean[:180] or fallback
-
-
-def unique_dir(path: Path) -> Path:
-    if not path.exists():
-        return path
-    parent = path.parent
-    stem = path.name
-    index = 2
-    while True:
-        candidate = parent / f"{stem} ({index})"
-        if not candidate.exists():
-            return candidate
-        index += 1
+def assert_never(value: NoReturn) -> NoReturn:
+    raise AssertionError(f"Unexpected variant: {value!r}")
 
 
 class RunError(Exception):
     pass
 
 
-@dataclass(frozen=True)
+class WordTiming(TypedDict):
+    start: float
+    end: float
+    text: str
+
+
+class Turn(TypedDict):
+    speaker: str | None
+    start: float
+    end: float
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class AutoProbe:
+    kind: Literal["auto_probe"] = "auto_probe"
+
+
+@dataclass(frozen=True, slots=True)
+class GigaAm:
+    kind: Literal["gigaam"] = "gigaam"
+    lang: str = "auto"
+
+
+@dataclass(frozen=True, slots=True)
+class Parakeet:
+    kind: Literal["parakeet"] = "parakeet"
+    lang: str = "auto"
+
+
+AsrTarget: TypeAlias = GigaAm | Parakeet
+AsrPlan: TypeAlias = AutoProbe | AsrTarget
+
+
+@dataclass(frozen=True, slots=True)
+class DiarSkipped:
+    status: Literal["skipped"] = "skipped"
+
+
+@dataclass(frozen=True, slots=True)
+class DiarOk:
+    status: Literal["success"] = "success"
+    segments: tuple[SpeakerSegment, ...] = ()
+    speakers: int = 1
+    elapsed_s: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class DiarFailed:
+    status: Literal["failed"] = "failed"
+    error: str = ""
+    elapsed_s: float = 0.0
+
+
+DiarOutcome: TypeAlias = DiarSkipped | DiarOk | DiarFailed
+
+
+@dataclass(frozen=True, slots=True)
+class LocalFile:
+    kind: Literal["file"] = "file"
+    path: Path = Path()
+
+
+@dataclass(frozen=True, slots=True)
+class YouTubeUrl:
+    kind: Literal["youtube"] = "youtube"
+    url: str = ""
+
+
+MediaSource: TypeAlias = LocalFile | YouTubeUrl
+
+
+@dataclass(frozen=True, slots=True)
+class RunOptions:
+    speakers: str = "auto"
+    lang: str = "auto"
+    asr_engine: str = "auto"
+    formats: str | Iterable[str] | None = ()
+    overwrite: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class RunResult:
     out_dir: Path
     transcript_md: Path
@@ -51,272 +211,662 @@ class RunResult:
     speakers: int
     duration_s: float
     language: str
-    workdir: Path | None = None
     subtitle_paths: tuple[Path, ...] = ()
     diar_error: str | None = None
 
 
+AsrData: TypeAlias = tuple[tuple[WordTiming, ...], AsrTarget, DiarOutcome, str, float]
+
+
+def default_out_root() -> Path:
+    if env_root := os.environ.get("TRANSCRIBE_OUT_ROOT", "").strip():
+        return Path(env_root).expanduser()
+    cfg = Path.home() / ".config/transcribe/out_root"
+    try:
+        if cfg.is_file() and (val := cfg.read_text(encoding="utf-8").strip()):
+            return Path(val).expanduser()
+    except OSError:
+        pass
+    return Path.home() / "Downloads/transcripts"
+
+
+def safe_folder_name(name: str, fallback: str = "transcript") -> str:
+    clean = re.sub(r"[\x00-\x1f/:]+", " - ", name or "")
+    return re.sub(r"\s+", " ", clean).strip(" .-_")[:180] or fallback
+
+
+def unique_dir(path: Path) -> Path:
+    idx = 2
+    cand = path
+    while cand.exists():
+        cand, idx = path.parent / f"{path.name} ({idx})", idx + 1
+    return cand
+
+
 def format_duration(sec: float) -> str:
-    sec = int(round(sec))
-    h, rem = divmod(sec, 3600)
+    h, rem = divmod(round(sec), 3600)
     m, s = divmod(rem, 60)
     return f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
-def _default_out_root() -> Path:
-    env_root = os.environ.get("TRANSCRIBE_OUT_ROOT", "").strip()
-    if env_root:
-        return Path(env_root).expanduser()
-    cfg_file = Path.home() / ".config" / "transcribe" / "out_root"
+def resolve_asr_plan(asr_engine: str, lang: str = "auto") -> AsrPlan:
+    if asr_engine == "auto":
+        return (
+            AutoProbe()
+            if lang == "auto"
+            else (Parakeet("parakeet", "en") if lang == "en" else GigaAm("gigaam", lang))
+        )
+    if asr_engine == "gigaam":
+        return GigaAm(lang=lang)
+    if asr_engine == "parakeet":
+        return Parakeet(lang=lang)
+    raise RunError(f"неподдерживаемый движок ASR: {asr_engine}")
+
+
+def parse_speakers(value: str) -> SpeakerSpec:
+    if value in ("off", "auto"):
+        return value
+    if re.fullmatch(r"[0-9]{1,9}", value) and int(value) > 0:
+        return int(value)
+    raise RunError("--speakers: укажите auto, off или положительное целое число")
+
+
+def normalize_formats(formats: str | Iterable[str] | None) -> tuple[SubtitleFormat, ...]:
+    items = () if formats is None else (formats.split(",") if isinstance(formats, str) else formats)
+    norm = tuple(dict.fromkeys(str(f).strip().lower() for f in items if str(f).strip()))
+    if bad := [f for f in norm if f not in ("srt", "vtt")]:
+        raise RunError(f"unsupported subtitle format: {', '.join(bad)}")
+    return tuple("srt" if f == "srt" else "vtt" for f in norm)
+
+
+def parse_source(raw: str | Path) -> MediaSource:
+    text = str(raw)
+    if "://" in text:
+        url = urlsplit(text)
+        host = url.hostname or ""
+        if url.scheme not in ("http", "https") or not (
+            host in ("youtube.com", "youtu.be") or host.endswith(".youtube.com")
+        ):
+            raise RunError("поддерживаются локальные файлы и YouTube-ссылки")
+        return YouTubeUrl(url=text)
+    if not (path := Path(raw)).is_file():
+        raise RunError(f"файл не найден: {raw}")
+    return LocalFile(path=path.resolve())
+
+
+def is_wav16k_mono_pcm(path: Path) -> bool:
+    if path.suffix.lower() != ".wav":
+        return False
     try:
-        if cfg_file.is_file():
-            configured = cfg_file.read_text(encoding="utf-8").strip()
-            if configured:
-                return Path(configured).expanduser()
-    except OSError:
-        pass
-    return Path.home() / "Downloads" / "transcripts"
+        with wave.open(str(path), "rb") as wf:
+            return (wf.getnchannels(), wf.getsampwidth(), wf.getframerate(), wf.getcomptype()) == (
+                1,
+                2,
+                16000,
+                "NONE",
+            )
+    except (OSError, EOFError, wave.Error):
+        return False
 
 
-DEFAULT_OUT_ROOT = _default_out_root()
-_REPO_FLUID = Path(__file__).resolve().parents[2] / "vendor" / "fluidaudiocli"
-FLUID = _REPO_FLUID if _REPO_FLUID.exists() else Path(sys.prefix) / "share" / "transcribe" / "vendor" / "fluidaudiocli"
+def detect_language(text: str) -> DetectedLang:
+    cyr, lat = len(re.findall(r"[А-Яа-яЁё]", text)), len(re.findall(r"[A-Za-z]", text))
+    if (total := cyr + lat) < 20:
+        return "auto"
+    if cyr / total >= 0.2 and lat / total >= 0.2:
+        return "mixed"
+    if cyr / total >= 0.50 or (cyr >= 15 and cyr / total >= 0.20):
+        return "ru"
+    words, diac = re.findall(r"[a-z]+", text.lower()), len(re.findall(r"[À-ÖØ-öø-ÿĀ-ž]", text))
+    is_en = (
+        len(words) >= 8
+        and diac / max(lat, 1) < 0.02
+        and sum(w in _EN_STOPWORDS for w in words) / len(words) >= 0.20
+    )
+    return "en" if (cyr / total < 0.05 and is_en) else "auto"
 
 
-def assign_speaker(w_start: float, w_end: float, diar: list, max_nearest_gap: float = 5.0) -> str | None:
-    word_dur = max(w_end - w_start, 0.001)
-    overlaps, best, best_ov = [], None, 0.0
-    for seg in diar:
-        s, e, spk = seg[:3]
-        quality = float(seg[3]) if len(seg) > 3 else 1.0
-        ov = min(w_end, e) - max(w_start, s)
-        if ov > best_ov:
-            best_ov, best = ov, spk
-        if ov > 0:
-            overlaps.append((ov / word_dur, quality, ov, spk))
-    if overlaps:
-        significant = [item for item in overlaps if item[0] >= 0.35]
-        if significant:
-            return max(significant, key=lambda item: (item[1], item[0], item[2]))[3]
-    if best is not None:
-        return best
-    nearest, nearest_gap = None, max_nearest_gap
-    for seg in diar:
-        s, e, spk = seg[:3]
-        gap = s - w_end if w_end < s else w_start - e if w_start > e else 0.0
-        if gap <= nearest_gap:
-            nearest_gap, nearest = gap, spk
-    return nearest
+def _hf_snapshot(repo_id: str) -> str:
+    hub = importlib.import_module("huggingface_hub")
+    try:
+        return str(hub.snapshot_download(repo_id, local_files_only=True))
+    except Exception:
+        return str(hub.snapshot_download(repo_id))
 
 
-def _smooth_clause_speakers(words: list, speakers: list[str | None]) -> list[str | None]:
-    if len(words) <= 1:
-        return speakers
+def _load_gigaam() -> tuple[Any, Any, Any]:
+    if _gigaam_cache:
+        return _gigaam_cache[0]
+    try:
+        mx = importlib.import_module("mlx.core")
+        nn = importlib.import_module("mlx.nn")
+        spm = importlib.import_module("sentencepiece")
+        gigaam = importlib.import_module("gigaam_mlx")
+        zap = importlib.import_module("gigaam_mlx.zapformer")
+        tree_flatten = importlib.import_module("mlx.utils").tree_flatten
+    except ImportError as exc:
+        raise RunError(f"gigaam-mlx не установлен: {exc}; переустановите CLI") from exc
+    mx.set_cache_limit(256 * 1024 * 1024)
+    target = GIGAAM_INT8_CACHE_ROOT / "multilingual_v2"
 
-    clauses: list[list[int]] = []
-    cur = [0]
-    for i in range(1, len(words)):
-        prev_txt = words[i - 1]["text"].strip()
-        gap = words[i]["start"] - words[i - 1]["end"]
-        if (prev_txt and prev_txt[-1] in ".!?…") or gap > 0.6:
-            clauses.append(cur)
-            cur = [i]
-        else:
-            cur.append(i)
-    clauses.append(cur)
+    def pred(path: str, mod: Any) -> bool:
+        w = int(mod.weight.shape[-1]) if isinstance(mod, nn.Linear) else 0
+        return (
+            w >= 256 and w % 64 == 0 and not any(k in path for k in ("language", "head", "joint"))
+        )
 
+    if not all(
+        (target / n).is_file() and (target / n).stat().st_size > 0
+        for n in ("weights_int8.safetensors", "tokenizer.model", "config.json")
+    ):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".gigaam-", dir=target.parent) as tmp_dir:
+            staged, src = Path(tmp_dir) / "out", Path(_hf_snapshot(GIGAAM_REPO))
+            staged.mkdir()
+            fp16, _ = gigaam.load_model("multilingual_v2", repo_id=str(src), dtype="float16")
+            nn.quantize(fp16, group_size=64, bits=8, class_predicate=pred)
+            mx.eval(fp16.parameters())
+            mx.save_safetensors(
+                str(staged / "weights_int8.safetensors"), dict(tree_flatten(fp16.parameters()))
+            )
+            for n in ("tokenizer.model", "config.json"):
+                shutil.copy2(src / n, staged / n)
+            shutil.rmtree(target, ignore_errors=True)
+            os.replace(staged, target)
+            mx.clear_cache()
+
+    model = zap.GigaAMMultilingualV2MLX()
+    nn.quantize(model, group_size=64, bits=8, class_predicate=pred)
+    model.load_weights(str(target / "weights_int8.safetensors"))
+    model.eval()
+    _gigaam_cache.append(
+        (
+            model,
+            spm.SentencePieceProcessor(model_file=str(target / "tokenizer.model")),
+            gigaam.load_vad_model(repo_id=_hf_snapshot(GIGAAM_VAD_REPO)),
+        )
+    )
+    return _gigaam_cache[0]
+
+
+def _probe_language(wav: Path) -> DetectedLang:
+    model, tok, _ = _load_gigaam()
+    gigaam, mx = importlib.import_module("gigaam_mlx"), importlib.import_module("mlx.core")
+    with tempfile.TemporaryDirectory(prefix="gigaam-probe-") as tmp_dir:
+        probe_wav = wav
+        if is_wav16k_mono_pcm(wav):
+            with wave.open(str(wav), "rb") as wf:
+                win, nframes = wf.getframerate() * 8, wf.getnframes()
+                if nframes > win * 3:
+                    probe_wav = Path(tmp_dir) / "probe.wav"
+                    with wave.open(str(probe_wav), "wb") as out:
+                        out.setparams(wf.getparams())
+                        for pos in (0, max(0, nframes // 2 - win // 2), max(0, nframes - win)):
+                            wf.setpos(pos)
+                            out.writeframes(wf.readframes(win))
+        segs = gigaam.transcribe_file(
+            str(probe_wav),
+            model=model,
+            tokenizer=tok,
+            vad=False,
+            batch_size=3,
+            word_timestamps=False,
+            language="auto",
+            verbose=False,
+        )
+        mx.clear_cache()
+    return detect_language(" ".join(str(s["text"]).strip() for s in segs))
+
+
+def _run_gigaam(wav: Path, lang: str) -> tuple[WordTiming, ...]:
+    model, tok, vad = _load_gigaam()
+    gigaam, mx = importlib.import_module("gigaam_mlx"), importlib.import_module("mlx.core")
+    try:
+        segs = gigaam.transcribe_file(
+            str(wav),
+            model=model,
+            tokenizer=tok,
+            vad=vad,
+            batch_size=12,
+            word_timestamps=True,
+            language="ru-en" if lang == "ru" else lang,
+            verbose=False,
+        )
+        mx.clear_cache()
+    except RunError:
+        raise
+    except Exception as exc:
+        raise RunError(f"gigaam-mlx ошибка распознавания: {exc}") from exc
+    return _parse_words(
+        (
+            (w["start"], w["end"], w["text"])
+            for s in segs
+            for w in s.get("words", [])
+            if isinstance(w.get("text"), str) and w["text"].strip()
+        ),
+        "words gigaam-mlx",
+    )
+
+
+def _run_cmd(cmd: list[str], label: str, cancel: Event | None = None) -> str:
+    try:
+        with subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        ) as proc:
+            try:
+                while True:
+                    if cancel is not None and cancel.is_set():
+                        raise RunError(f"{label}: обработка отменена")
+                    try:
+                        out, err = proc.communicate(timeout=None if cancel is None else 0.1)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            except BaseException:
+                proc.kill()
+                proc.communicate()
+                raise
+            if proc.returncode:
+                raise RunError(f"{label}: {(err or out or '').strip() or f'код {proc.returncode}'}")
+            return out
+    except OSError as exc:
+        raise RunError(f"{label}: {exc}") from exc
+
+
+def _run_fluid(cmd: list[str], flag: str, cancel: Event | None = None) -> dict[str, Any]:
+    with tempfile.NamedTemporaryFile(prefix="engine_", suffix=".json") as tmp:
+        _run_cmd([*cmd, flag, tmp.name], "FluidAudio", cancel=cancel)
+        try:
+            data: object = json.loads(Path(tmp.name).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise RunError(f"не удалось прочитать ответ движка: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RunError("ответ движка не JSON-объект")
+    return cast(dict[str, Any], data)
+
+
+def run_diarization(
+    binary: Path,
+    wav: Path,
+    speakers: Literal["auto"] | int,
+    *,
+    cancel: Event | None = None,
+    compute_units: str | None = None,
+) -> dict[str, Any]:
+    cmd = [str(binary), "process", str(wav), "--mode", "offline"]
+    if compute_units is not None:
+        cmd += ["--compute-units", compute_units]
+    if isinstance(speakers, int):
+        cmd += ["--num-speakers", str(speakers)]
+    return _run_fluid(cmd, "--output", cancel=cancel)
+
+
+def _parse_words(items: Iterable[tuple[Any, Any, Any]], label: str) -> tuple[WordTiming, ...]:
+    words: list[WordTiming] = []
+    try:
+        for rs, re_, text in items:
+            start, end = float(rs), float(re_)
+            if not (
+                isinstance(text, str)
+                and text.strip()
+                and math.isfinite(start)
+                and math.isfinite(end)
+                and 0 <= start <= end
+            ):
+                raise ValueError("некорректное слово или таймкод")
+            words.append({"start": start, "end": end, "text": text})
+        return tuple(sorted(words, key=lambda w: w["start"]))
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise RunError(f"некорректные {label}: {exc}") from exc
+
+
+def _parse_diar(data: dict[str, Any]) -> tuple[tuple[SpeakerSegment, ...], int]:
+    try:
+        raw = [
+            (
+                float(s["startTimeSeconds"]),
+                float(s["endTimeSeconds"]),
+                s["speakerId"],
+                float(s.get("qualityScore", 1.0)),
+            )
+            for s in data["segments"]
+        ]
+        for st, en, spk, q in raw:
+            if not (
+                all(math.isfinite(v) for v in (st, en, q))
+                and 0 <= st <= en
+                and isinstance(spk, str | int)
+                and str(spk).strip()
+            ):
+                raise ValueError("некорректный сегмент спикера")
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise RunError(f"некорректные segments: {exc}") from exc
+    labels: dict[str | int, str] = {}
+    return tuple(
+        (st, en, labels.setdefault(spk, f"S{len(labels) + 1}"), q)
+        for st, en, spk, q in sorted(raw, key=lambda t: t[0])
+    ), len(labels)
+
+
+def _resolve_target(wav: Path, plan: AsrPlan) -> AsrTarget:
+    match plan:
+        case AutoProbe():
+            det = _probe_language(wav)
+            return (
+                Parakeet("parakeet", "en")
+                if det == "en"
+                else GigaAm("gigaam", "ru" if det in ("ru", "mixed") else "auto")
+            )
+        case GigaAm() | Parakeet():
+            return plan
+        case _ as unreachable:
+            raise assert_never(unreachable)
+
+
+def _run_asr(
+    binary: Path, wav: Path, target: AsrTarget
+) -> tuple[tuple[WordTiming, ...], str | None]:
+    if isinstance(target, GigaAm):
+        return _run_gigaam(wav, target.lang), None
+    cmd = [str(binary), *["transcribe"], str(wav), *["--word-timestamps", "--model-version", "v3"]]
+    data = _run_fluid(
+        cmd if target.lang == "auto" else [*cmd, "--language", target.lang], "--output-json"
+    )
+    try:
+        items = ((w["startTime"], w["endTime"], w["word"]) for w in data["wordTimings"])
+    except (KeyError, TypeError) as exc:
+        raise RunError(f"некорректные wordTimings: {exc}") from exc
+    lang = data.get("language")
+    return _parse_words(items, "wordTimings"), lang if isinstance(lang, str) else None
+
+
+def _finish_diar(
+    speakers: SpeakerSpec,
+    run_fn: Callable[[], dict[str, Any]],
+    future: Future[dict[str, Any]] | None,
+    on_stage: StageCallback | None,
+) -> DiarOutcome:
+    if speakers == "off":
+        return DiarSkipped()
+    if on_stage and (future is None or not future.done()):
+        on_stage("diar")
+    t0 = time.perf_counter()
+    try:
+        segs, cnt = _parse_diar(future.result() if future is not None else run_fn())
+        return DiarOk(segments=segs, speakers=cnt, elapsed_s=time.perf_counter() - t0)
+    except RunError as exc:
+        if speakers == "auto":
+            return DiarFailed(
+                error=" ".join(str(exc).split())[:500], elapsed_s=time.perf_counter() - t0
+            )
+        raise
+
+
+def _transcribe(
+    wav: Path,
+    *,
+    binary: Path,
+    plan: AsrPlan,
+    speakers: SpeakerSpec = "auto",
+    on_stage: StageCallback | None = None,
+) -> AsrData:
+    target = _resolve_target(wav, plan)
+    # MLX runs on Metal GPU; keep FluidAudio offline diarizer off-GPU so both overlap cleanly.
+    parallel = speakers != "off" and target.kind == "gigaam"
+    cancel = Event()
+
+    def diarize() -> dict[str, Any]:
+        assert speakers != "off"
+        return run_diarization(
+            binary,
+            wav,
+            speakers,
+            cancel=cancel if parallel else None,
+            compute_units="ane" if parallel else None,
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            future: Future[dict[str, Any]] | None = pool.submit(diarize) if parallel else None
+            if on_stage:
+                on_stage("asr")
+            t0 = time.perf_counter()
+            words, eng_lang = _run_asr(binary, wav, target)
+            asr_s = time.perf_counter() - t0
+            if not words:
+                raise RunError("ASR вернул пустой результат")
+            diar = _finish_diar(speakers, diarize, future, on_stage)
+        finally:
+            cancel.set()
+
+    fallback = (
+        eng_lang
+        if (eng_lang and eng_lang.lower() != "auto")
+        else detect_language(" ".join(w["text"] for w in words))
+    )
+    return words, target, diar, target.lang if target.lang != "auto" else fallback, asr_s
+
+
+def assign_speaker(
+    w_start: float, w_end: float, diar: Sequence[DiarInput], max_nearest_gap: float = 5.0
+) -> str | None:
+    dur = max(w_end - w_start, 0.001)
+    ov_list = [
+        (ov / dur, float(s[3]) if len(s) > 3 else 1.0, ov, s[2])
+        for s in diar
+        if (ov := min(w_end, s[1]) - max(w_start, s[0])) > 0
+    ]
+    if sig := [x for x in ov_list if x[0] >= 0.35]:
+        return max(sig, key=lambda x: (x[1], x[0], x[2]))[3]
+    if ov_list:
+        return max(ov_list, key=lambda x: x[2])[3]
+    valid = [
+        (gap, s[2])
+        for s in diar
+        if (gap := s[0] - w_end if w_end < s[0] else max(w_start - s[1], 0.0)) <= max_nearest_gap
+    ]
+    return min(valid, key=lambda x: x[0])[1] if valid else None
+
+
+def _smooth_speakers(words: Sequence[WordTiming], speakers: list[str | None]) -> list[str | None]:
     smoothed = list(speakers)
-    for cl in clauses:
-        if len(cl) <= 1:
+    runs = [(sp, list(g)) for sp, g in groupby(range(len(words)), key=lambda i: smoothed[i])]
+    for i in range(1, len(runs) - 1):
+        idxs, left = runs[i][1], runs[i - 1][0]
+        if (
+            left is None
+            or left != runs[i + 1][0]
+            or len(idxs) > 2
+            or words[idxs[-1]]["end"] - words[idxs[0]]["start"] >= 0.8
+        ):
             continue
-        runs: list[list] = []
-        for idx in cl:
-            sp = smoothed[idx]
-            if runs and runs[-1][0] == sp:
-                runs[-1][1].append(idx)
-            else:
-                runs.append([sp, [idx]])
-        if len(runs) <= 1:
-            continue
-
-        dur_by_spk: dict[str, float] = {}
-        for idx in cl:
-            sp = smoothed[idx]
-            if sp is not None:
-                dur_by_spk[sp] = dur_by_spk.get(sp, 0.0) + max(words[idx]["end"] - words[idx]["start"], 0.05)
-        dom = max(dur_by_spk, key=dur_by_spk.get) if dur_by_spk else None
-
-        for r_i, (sp, idxs) in enumerate(runs):
-            dur = words[idxs[-1]]["end"] - words[idxs[0]]["start"]
-            if sp == dom or len(idxs) > 2 or dur >= 0.8:
-                continue
-            left_sp = runs[r_i - 1][0] if r_i > 0 else None
-            right_sp = runs[r_i + 1][0] if r_i + 1 < len(runs) else None
-            left_gap = (words[idxs[0]]["start"] - words[idxs[0] - 1]["end"]) if r_i > 0 else 0.0
-            right_gap = (words[idxs[-1] + 1]["start"] - words[idxs[-1]]["end"]) if r_i + 1 < len(runs) else 0.0
-            if left_sp is not None and right_sp is not None and left_sp == right_sp:
-                replacement = left_sp
-            elif r_i == 0 and right_sp is not None and right_gap < 0.35:
-                replacement = right_sp
-            elif r_i == len(runs) - 1 and left_sp is not None and left_gap < 0.35:
-                replacement = left_sp
-            elif dom is not None and sp != dom and left_gap < 0.35 and right_gap < 0.35:
-                replacement = dom
-            else:
-                continue
+        edges = words[idxs[0] - 1]["text"].strip()[-1:] + words[idxs[-1]]["text"].strip()[-1:]
+        gaps = (
+            words[idxs[0]]["start"] - words[idxs[0] - 1]["end"],
+            words[idxs[-1] + 1]["start"] - words[idxs[-1]]["end"],
+        )
+        if not any(ch in ".!?…" for ch in edges) and max(gaps) <= 0.6:
             for idx in idxs:
-                smoothed[idx] = replacement
+                smoothed[idx] = left
     return smoothed
 
 
-def merge_words_to_turns(words: list, diar: list, max_gap: float = 1.5,
-                         max_chars: int = 600, max_duration: float = float("inf")) -> list[dict]:
+def merge_words_to_turns(
+    words: Sequence[WordTiming],
+    diar: Sequence[DiarInput],
+    max_gap: float = 1.5,
+    max_chars: int = 600,
+    max_duration: float = float("inf"),
+) -> list[Turn]:
     if not words:
         return []
-    candidates, cursor, nearest_gap = [], 0, 5.0
-    diar = sorted(diar, key=lambda seg: seg[0])
+    candidates: list[DiarInput] = []
     word_speakers: list[str | None] = []
-    for word in words:
-        while cursor < len(diar) and diar[cursor][0] <= word["end"] + nearest_gap:
-            candidates.append(diar[cursor])
+    cursor, ordered = 0, sorted(diar, key=lambda s: s[0])
+    for w in words:
+        while cursor < len(ordered) and ordered[cursor][0] <= w["end"] + 5.0:
+            candidates.append(ordered[cursor])
             cursor += 1
-        candidates = [seg for seg in candidates if seg[1] >= word["start"] - nearest_gap]
-        word_speakers.append(assign_speaker(word["start"], word["end"], candidates, nearest_gap))
-
-    if diar:
-        word_speakers = _smooth_clause_speakers(words, word_speakers)
-
-    turns = []
-    for word, speaker in zip(words, word_speakers):
-        text = word["text"].strip()
-        last = turns[-1] if turns else None
-        if (last is not None and last["speaker"] == speaker
-                and word["start"] - last["end"] <= max_gap
-                and len(last["text"]) + 1 + len(text) <= max_chars
-                and word["end"] - last["start"] <= max_duration):
-            last["text"] += " " + text
-            last["end"] = max(last["end"], word["end"])
+        candidates = [s for s in candidates if s[1] >= w["start"] - 5.0]
+        word_speakers.append(assign_speaker(w["start"], w["end"], candidates, 5.0))
+    if ordered:
+        word_speakers = _smooth_speakers(words, word_speakers)
+    turns: list[Turn] = []
+    for w, spk in zip(words, word_speakers, strict=True):
+        txt, last = w["text"].strip(), turns[-1] if turns else None
+        if (
+            last is not None
+            and last["speaker"] == spk
+            and w["start"] - last["end"] <= max_gap
+            and len(last["text"]) + 1 + len(txt) <= max_chars
+            and w["end"] - last["start"] <= max_duration
+        ):
+            last["text"] += " " + txt
+            last["end"] = max(last["end"], w["end"])
         else:
-            turns.append({"speaker": speaker, "start": word["start"], "end": word["end"],
-                          "text": text})
+            turns.append({"speaker": spk, "start": w["start"], "end": w["end"], "text": txt})
     return turns
 
 
 def _fetch_youtube_audio(url: str, workdir: Path) -> tuple[Path, str]:
     if not shutil.which("yt-dlp"):
         raise RunError("для YouTube нужен yt-dlp (brew install yt-dlp)")
-    out_tmpl = str(workdir / "yt_audio.%(ext)s")
-    result = _run_checked_tool(
-        ["yt-dlp", "--no-simulate", "--print", "after_move:%(title)s",
-         "-f", "bestaudio", "-o", out_tmpl, url],
-        "yt-dlp не смог скачать аудио")
+    cmd = ["yt-dlp", "--no-simulate", "--print", "after_move:%(title)s", "-f", "bestaudio", "-o"]
+    out = _run_cmd([*cmd, str(workdir / "yt_audio.%(ext)s"), url], "yt-dlp")
     files = list(workdir.glob("yt_audio.*"))
     if not files:
         raise RunError("yt-dlp не скачал аудио")
-    title = next((line.strip() for line in reversed(result.stdout.splitlines()) if line.strip()), "youtube")
-    return files[0], title
+    return files[0], next(
+        (ln.strip() for ln in reversed(out.splitlines()) if ln.strip()), "youtube"
+    )
 
 
-def _wav_duration(path: Path) -> float:
+def _prepare_audio(source: MediaSource, workdir: Path) -> tuple[Path, str, float, float]:
+    src, title = (
+        _fetch_youtube_audio(source.url, workdir)
+        if isinstance(source, YouTubeUrl)
+        else (source.path, source.path.stem)
+    )
+    if isinstance(source, LocalFile) and is_wav16k_mono_pcm(src):
+        wav, prep_s = src, 0.0
+    else:
+        wav, t0 = workdir / "audio_16k.wav", time.perf_counter()
+        _run_cmd(
+            [
+                *["ffmpeg", "-y", "-loglevel", "error", "-i"],
+                str(src),
+                *["-ar", "16000", "-ac", "1"],
+                str(wav),
+            ],
+            "ffmpeg",
+        )
+        prep_s = round(time.perf_counter() - t0, 1)
     try:
-        with wave.open(str(path), "rb") as wav:
-            return wav.getnframes() / wav.getframerate()
+        with wave.open(str(wav), "rb") as wf:
+            return wav, title, prep_s, wf.getnframes() / wf.getframerate()
     except (OSError, EOFError, wave.Error, ZeroDivisionError) as exc:
-        raise RunError(f"не удалось прочитать WAV {path}: {exc}") from exc
+        raise RunError(f"не удалось прочитать WAV {wav}: {exc}") from exc
 
 
-def _is_wav16k_mono_pcm(path: Path) -> bool:
-    if path.suffix.lower() != ".wav":
-        return False
-    try:
-        with wave.open(str(path), "rb") as wav:
-            return (
-                wav.getnchannels() == 1
-                and wav.getsampwidth() == 2
-                and wav.getframerate() == 16000
-                and wav.getcomptype() == "NONE"
-            )
-    except (OSError, EOFError, wave.Error):
-        return False
+def _render_subtitles(turns: Sequence[Turn], multi: bool, fmt: SubtitleFormat) -> str:
+    sep = "," if fmt == "srt" else "."
+    blocks: list[str] = []
+    for i, t in enumerate(turns, 1):
+        ts = tuple(
+            f"{h:02d}:{m:02d}:{s:02d}{sep}{ms:03d}"
+            for v in (t["start"], t["end"])
+            for h, r1 in (divmod(max(0, round(float(v) * 1000)), 3_600_000),)
+            for m, r2 in (divmod(r1, 60_000),)
+            for s, ms in (divmod(r2, 1_000),)
+        )
+        body = f"{t['speaker'] or 'UNKNOWN'}: {t['text']}" if multi else t["text"]
+        blocks.append(
+            f"{i}\n{ts[0]} --> {ts[1]}\n{body}" if fmt == "srt" else f"{ts[0]} --> {ts[1]}\n{body}"
+        )
+    return ("WEBVTT\n\n" if fmt == "vtt" else "") + ("\n\n".join(blocks) + "\n" if blocks else "")
 
 
-def _to_wav16k(src: Path, dst: Path):
-    _run_checked_tool(
-        ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
-         "-ar", "16000", "-ac", "1", str(dst)],
-        "ffmpeg не смог подготовить аудио")
-
-
-def _run_checked_tool(command: list[str], label: str) -> subprocess.CompletedProcess:
-    try:
-        return subprocess.run(command, check=True, capture_output=True, text=True)
-    except subprocess.CalledProcessError as exc:
-        detail = (exc.stderr or exc.stdout or "").strip()
-        raise RunError(f"{label}: {detail or 'команда завершилась с ошибкой'}") from exc
-    except OSError as exc:
-        raise RunError(f"{label}: {exc}") from exc
-
-
-def _render_md(meta: dict, turns: list, multi: bool) -> str:
-    fm = [
+def _build_artifacts(
+    source: MediaSource,
+    out_dir: Path,
+    duration: float,
+    asr: AsrData,
+    *,
+    opts: RunOptions,
+    fmts: tuple[SubtitleFormat, ...],
+    timing: tuple[float, float],
+) -> tuple[dict[str, str], int, str | None]:
+    words, target, diar, lang_out, asr_s = asr
+    n_spk = max(diar.speakers, 1) if isinstance(diar, DiarOk) else 1
+    segs = diar.segments if isinstance(diar, DiarOk) else ()
+    diar_err = diar.error if isinstance(diar, DiarFailed) else None
+    diar_info: dict[str, Any] = {
+        "requested": opts.speakers != "off",
+        "status": diar.status,
+        "fallback": "single-speaker" if isinstance(diar, DiarFailed) else None,
+        "error": diar_err,
+    }
+    multi, turns = n_spk > 1, merge_words_to_turns(words, segs)
+    asr_lbl = "gigaam-mlx-multilingual_v2" if target.kind == "gigaam" else "fluidaudio-parakeet-v3"
+    meta: dict[str, Any] = {
+        "source": source.url if isinstance(source, YouTubeUrl) else source.path.name,
+        "source_path": None if isinstance(source, YouTubeUrl) else str(source.path),
+        "duration": duration,
+        "speakers": n_spk,
+        "language": lang_out,
+        "engine": f"{asr_lbl} + fluidaudio-offline" if multi else asr_lbl,
+        "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "subtitle_formats": list(fmts),
+    }
+    head = [
         "---",
-        f"source: {meta['source']}",
-        f"duration: {format_duration(meta['duration'])}",
-        f"speakers: {meta['speakers']}",
-        f"language: {meta['language']}",
-        f"engine: {meta['engine']}",
-        f"generated: {meta['generated']}",
+        *(
+            f"{k}: {format_duration(duration) if k == 'duration' else meta[k]}"
+            for k in ("source", "duration", "speakers", "language", "engine", "generated")
+        ),
         "---",
         "",
     ]
-    body = []
-    for t in turns:
-        ts = format_duration(t["start"])
-        if multi and t["speaker"]:
-            body.append(f"**[{ts} · {t['speaker']}]** {t['text']}")
-        else:
-            body.append(f"**[{ts}]** {t['text']}")
-        body.append("")
-    return "\n".join(fm + body).rstrip() + "\n"
-
-
-def _subtitle_timestamp(sec: float, separator: str) -> str:
-    total_ms = max(0, int(round(float(sec) * 1000)))
-    hours, remainder = divmod(total_ms, 3_600_000)
-    minutes, remainder = divmod(remainder, 60_000)
-    seconds, millis = divmod(remainder, 1_000)
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d}{separator}{millis:03d}"
-
-
-def _render_subtitles(turns: list, multi: bool, fmt: str) -> str:
-    separator = "," if fmt == "srt" else "."
-    blocks = []
-    for index, turn in enumerate(turns, 1):
-        timing = (f"{_subtitle_timestamp(turn['start'], separator)} --> "
-                  f"{_subtitle_timestamp(turn['end'], separator)}")
-        text = turn["text"].strip()
-        if multi:
-            text = f"{turn.get('speaker') or 'UNKNOWN'}: {text}"
-        if fmt == "srt":
-            blocks.append(f"{index}\n{timing}\n{text}")
-        else:
-            blocks.append(f"{timing}\n{text}")
-    if fmt == "vtt":
-        return "WEBVTT\n\n" + ("\n\n".join(blocks) + "\n" if blocks else "")
-    return "\n\n".join(blocks) + ("\n" if blocks else "")
-
-
-def normalize_formats(formats) -> tuple[str, ...]:
-    if formats is None:
-        return ()
-    if isinstance(formats, str):
-        formats = formats.split(",")
-    normalized = tuple(dict.fromkeys(
-        str(fmt).strip().lower() for fmt in formats if str(fmt).strip()))
-    invalid = [fmt for fmt in normalized if fmt not in {"srt", "vtt"}]
-    if invalid:
-        raise RunError(f"unsupported subtitle format: {', '.join(invalid)}")
-    return normalized
+    body = [
+        item
+        for t in turns
+        for item in (
+            f"**[{format_duration(t['start'])}"
+            + (f" · {t['speaker']}]**" if multi and t["speaker"] else "]**")
+            + f" {t['text']}",
+            "",
+        )
+    ]
+    artifacts = {
+        "transcript.md": "\n".join(head + body).rstrip() + "\n",
+        "transcript.json": json.dumps(
+            {**meta, "turns": turns, "words": list(words)}, ensure_ascii=False, indent=2
+        ),
+    }
+    if fmts:
+        cues = merge_words_to_turns(words, segs, max_chars=80, max_duration=6.0)
+        for fmt in fmts:
+            artifacts[f"transcript.{fmt}"] = _render_subtitles(cues, multi, fmt)
+    timings_s = {
+        "prep_s": timing[0],
+        "asr_s": round(asr_s, 1),
+        "diar_s": None if isinstance(diar, DiarSkipped) else round(diar.elapsed_s, 1),
+        "total_s": round(time.perf_counter() - timing[1], 1),
+    }
+    artifacts["manifest.json"] = json.dumps(
+        {
+            **meta,
+            "out_dir": str(out_dir),
+            "timings_s": timings_s,
+            "asr_engine": target.kind,
+            "words": len(words),
+            "turns": len(turns),
+            "diarization": diar_info,
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+    return artifacts, n_spk, diar_err
 
 
 def _check_output(out_dir: Path, overwrite: bool) -> None:
@@ -333,157 +883,76 @@ def _check_output(out_dir: Path, overwrite: bool) -> None:
 def _publish_artifacts(out_dir: Path, artifacts: dict[str, str], overwrite: bool) -> None:
     _check_output(out_dir, overwrite)
     out_dir.mkdir(parents=True, exist_ok=True)
-    transaction = Path(tempfile.mkdtemp(prefix=".transcribe-", dir=out_dir))
-    staged, previous = transaction / "new", transaction / "previous"
-    cleanup = True
-    try:
-        staged.mkdir()
-        previous.mkdir()
+    with tempfile.TemporaryDirectory(prefix=".transcribe-", dir=out_dir) as tmp_dir:
+        staged = Path(tmp_dir)
         for name, content in artifacts.items():
             (staged / name).write_text(content, encoding="utf-8")
         _check_output(out_dir, overwrite)
-        # ponytail: files publish individually; a hard kill leaves recoverable backups.
-        try:
-            for name in ARTIFACT_NAMES:
-                path = out_dir / name
-                if path.exists() or path.is_symlink():
-                    path.replace(previous / name)
-            for name in artifacts:
-                (staged / name).replace(out_dir / name)
-        except BaseException:
-            cleanup = False
-            try:
-                for name in artifacts:
-                    if not (staged / name).exists():
-                        (out_dir / name).unlink(missing_ok=True)
-                for saved in previous.iterdir():
-                    saved.replace(out_dir / saved.name)
-            except OSError as exc:
-                raise RunError(f"не удалось восстановить output; предыдущие файлы сохранены: {previous}") from exc
-            cleanup = True
-            raise
-    finally:
-        if cleanup:
-            shutil.rmtree(transaction, ignore_errors=True)
+        for name in ARTIFACT_NAMES:
+            if name not in artifacts:
+                (out_dir / name).unlink(missing_ok=True)
+        for name in artifacts:
+            os.replace(staged / name, out_dir / name)
 
 
-def run(input, *, out: Path | None = None, out_root: Path | None = None,
-        speakers: str = "auto", lang: str = "auto", diar_mode: str = "offline",
-        asr_engine: str = "auto", asr_model: str = "auto", precision: str = "auto",
-        keep_tmp: bool = False, formats=(), overwrite: bool = False,
-        on_stage: Callable[[str], None] | None = None) -> RunResult:
-    workdir = None
-    try:
-        parse_speakers(speakers)
-        subtitle_formats = normalize_formats(formats)
-        if diar_mode not in ("streaming", "offline"):
-            raise RunError("неподдерживаемый режим диаризации")
-        if precision not in GIGAAM_PRECISIONS:
-            raise RunError(f"неподдерживаемая точность: {precision}")
-        resolved_engine, resolved_model = resolve_asr_target(asr_engine, asr_model, lang)
-        if (asr_engine == "auto" or resolved_engine == "parakeet" or speakers != "off") and not FLUID.is_file():
-            raise RunError(f"не найден движок: {FLUID}")
-        if not shutil.which("ffmpeg"):
-            raise RunError("требуется ffmpeg")
-        if out is None and out_root is None:
-            raise RunError("укажите --out или --out-root")
-
-        is_url = "://" in str(input)
-        if is_url:
-            url = urlsplit(str(input))
-            host = url.hostname or ""
-            if url.scheme not in ("http", "https") or not (
-                    host in ("youtube.com", "youtu.be") or host.endswith(".youtube.com")):
-                raise RunError("поддерживаются локальные файлы и YouTube-ссылки")
-        elif not Path(input).is_file():
-            raise RunError(f"файл не найден: {input}")
-        source_path = None if is_url else Path(input).resolve()
-        out_dir = Path(out).expanduser().resolve() if out is not None else None
-        if out_dir is not None:
-            _check_output(out_dir, overwrite)
-
-        workdir = Path(tempfile.mkdtemp(prefix="transcribe_"))
-        timings = {}
+def run(
+    input: str | Path,
+    *,
+    out: Path | None = None,
+    out_root: Path | None = None,
+    opts: RunOptions = RunOptions(),
+    on_stage: StageCallback | None = None,
+) -> RunResult:
+    spk, fmts, plan = (
+        parse_speakers(opts.speakers),
+        normalize_formats(opts.formats),
+        resolve_asr_plan(opts.asr_engine, opts.lang),
+    )
+    if (plan.kind != "gigaam" or spk != "off") and not FLUID.is_file():
+        raise RunError(f"не найден движок: {FLUID}")
+    if not shutil.which("ffmpeg"):
+        raise RunError("требуется ffmpeg")
+    source = parse_source(input)
+    if out is None and out_root is None:
+        raise RunError("укажите --out или --out-root")
+    fixed = out.expanduser().resolve() if out is not None else None
+    if fixed is not None:
+        _check_output(fixed, opts.overwrite)
+        if (
+            isinstance(source, LocalFile)
+            and source.path.parent == fixed
+            and source.path.name in ARTIFACT_NAMES
+        ):
+            raise RunError("output would overwrite the source file")
+    with tempfile.TemporaryDirectory(prefix="transcribe_") as tmp_dir:
         total_t0 = time.perf_counter()
         if on_stage:
             on_stage("preparing")
-        if is_url:
-            src, title = _fetch_youtube_audio(str(input), workdir)
+        wav, title, prep_s, duration = _prepare_audio(source, Path(tmp_dir))
+        if fixed is not None:
+            out_dir, eff_ov = fixed, opts.overwrite
         else:
-            src, title = Path(input), Path(input).stem
-        if out_dir is None:
-            out_dir = unique_dir(Path(out_root).expanduser().resolve() /
-                                 safe_folder_name(title, "youtube" if is_url else "transcript"))
-        if source_path is not None and source_path.parent == out_dir and source_path.name in ARTIFACT_NAMES:
-            raise RunError("output would overwrite the source file")
-        if not is_url and _is_wav16k_mono_pcm(src):
-            wav = src
-            timings["prep_s"] = 0.0
-        else:
-            wav = workdir / "audio_16k.wav"
-            t0 = time.perf_counter()
-            _to_wav16k(src, wav)
-            timings["prep_s"] = round(time.perf_counter() - t0, 1)
-        duration = _wav_duration(wav)
-
-        engine = FluidAudioEngine(
-            binary=FLUID,
-            model=asr_model,
-            diar_mode=diar_mode,
-            asr_engine=asr_engine,
-            gigaam_precision=precision,
-        )
-        result = engine.transcribe(wav, lang=lang, speakers=speakers, on_stage=on_stage)
-        timings["asr_s"] = round(result.asr_s, 1)
-        timings["diar_s"] = round(result.diar_s, 1) if result.diar_s is not None else None
-        words = result.words
-        n_speakers = result.speakers
-        multi = n_speakers > 1
-        turns = merge_words_to_turns(words, result.segments)
-
-        generated = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        meta = {"source": str(input) if is_url else Path(input).name,
-                "source_path": None if source_path is None else str(source_path),
-                "duration": duration, "speakers": n_speakers, "language": result.language,
-                "engine": result.engine, "generated": generated,
-                "subtitle_formats": list(subtitle_formats)}
+            assert out_root is not None
+            fb = "youtube" if isinstance(source, YouTubeUrl) else "transcript"
+            out_dir, eff_ov = (
+                unique_dir(out_root.expanduser().resolve() / safe_folder_name(title, fb)),
+                False,
+            )
+        asr = _transcribe(wav, binary=FLUID, plan=plan, speakers=spk, on_stage=on_stage)
         if on_stage:
             on_stage("writing")
-        artifacts = {
-            "transcript.md": _render_md(meta, turns, multi),
-            "transcript.json": json.dumps({**meta, "turns": turns, "words": words}, ensure_ascii=False, indent=2),
-        }
-        if subtitle_formats:
-            cues = merge_words_to_turns(words, result.segments, max_chars=80, max_duration=6.0)
-            for fmt in subtitle_formats:
-                artifacts[f"transcript.{fmt}"] = _render_subtitles(cues, multi, fmt)
-
-        rtf = round(duration / result.asr_s, 1) if duration > 0 and result.asr_s > 0 else None
-        manifest = {**meta, "out_dir": str(out_dir), "timings_s": timings,
-                    "asr_rtf": rtf,
-                    "asr_engine": getattr(result, "asr_engine", None) or resolved_engine,
-                    "asr_model": getattr(result, "asr_model", None) or resolved_model,
-                    "asr_precision": getattr(result, "precision", None),
-                    "diar_mode": result.diar_mode,
-                    "speakers_arg": speakers, "words": len(words), "turns": len(turns),
-                    "engine_binary": str(FLUID), "diarization": {
-                        "requested": speakers != "off", "status": result.diar_status,
-                        "fallback": "single-speaker" if result.diar_status == "failed" else None,
-                        "error": result.diar_error,
-                    }}
-        timings["total_s"] = round(time.perf_counter() - total_t0, 1)
-        artifacts["manifest.json"] = json.dumps(manifest, ensure_ascii=False, indent=2)
-        _publish_artifacts(out_dir, artifacts, overwrite)
-        return RunResult(out_dir=out_dir,
-                         transcript_md=out_dir / "transcript.md",
-                         transcript_json=out_dir / "transcript.json",
-                         manifest=out_dir / "manifest.json",
-                         speakers=n_speakers, duration_s=duration, language=result.language,
-                         workdir=workdir if keep_tmp else None,
-                         subtitle_paths=tuple(out_dir / f"transcript.{fmt}" for fmt in subtitle_formats),
-                         diar_error=result.diar_error)
-    except (EngineError, OSError, ValueError) as exc:
-        raise RunError(str(exc)) from exc
-    finally:
-        if workdir is not None and not keep_tmp:
-            shutil.rmtree(workdir, ignore_errors=True)
+        artifacts, n_spk, diar_err = _build_artifacts(
+            source, out_dir, duration, asr, opts=opts, fmts=fmts, timing=(prep_s, total_t0)
+        )
+        _publish_artifacts(out_dir, artifacts, eff_ov)
+    return RunResult(
+        out_dir=out_dir,
+        transcript_md=out_dir / "transcript.md",
+        transcript_json=out_dir / "transcript.json",
+        manifest=out_dir / "manifest.json",
+        speakers=n_spk,
+        duration_s=duration,
+        language=asr[3],
+        subtitle_paths=tuple(out_dir / f"transcript.{f}" for f in fmts),
+        diar_error=diar_err,
+    )

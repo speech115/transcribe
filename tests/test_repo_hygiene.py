@@ -1,15 +1,27 @@
-from fnmatch import fnmatch
-from pathlib import Path
 import shutil
 import subprocess
+from fnmatch import fnmatch
+from pathlib import Path
 
 import pytest
 
 from transcribe.run import ARTIFACT_NAMES
 
-FORBIDDEN_MEDIA_SUFFIXES = frozenset({
-    ".wav", ".m4a", ".mp3", ".mp4", ".mkv", ".webm", ".ogg", ".flac", ".mov", ".aac", ".opus",
-})
+FORBIDDEN_MEDIA_SUFFIXES = frozenset(
+    {
+        ".wav",
+        ".m4a",
+        ".mp3",
+        ".mp4",
+        ".mkv",
+        ".webm",
+        ".ogg",
+        ".flac",
+        ".mov",
+        ".aac",
+        ".opus",
+    }
+)
 
 
 def find_forbidden_repo_paths(paths) -> list[str]:
@@ -26,14 +38,16 @@ def find_forbidden_repo_paths(paths) -> list[str]:
 
 
 def test_forbidden_repo_paths_rejects_media_artifacts_and_engine_json():
-    bad = find_forbidden_repo_paths([
-        "call.m4a",
-        "sub/transcript.md",
-        "engine_asr_123.json",
-        "src/transcribe/run.py",
-        "vendor/fluidaudiocli",
-        "skills/transcribe/SKILL.md",
-    ])
+    bad = find_forbidden_repo_paths(
+        [
+            "call.m4a",
+            "sub/transcript.md",
+            "engine_asr_123.json",
+            "src/transcribe/run.py",
+            "vendor/fluidaudiocli",
+            "skills/transcribe/SKILL.md",
+        ]
+    )
     assert bad == ["call.m4a", "sub/transcript.md", "engine_asr_123.json"]
 
 
