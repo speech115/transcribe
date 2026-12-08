@@ -83,8 +83,8 @@ def _doctor() -> None:
 def parse_cli(argv: list[str] | None = None) -> CliCommand:
     p = argparse.ArgumentParser(prog="transcribe", description=__doc__)
     p.add_argument("inputs", nargs="*", help="локальные медиафайлы или YouTube-URL")
-    p.add_argument("--speakers", default="auto", help="auto | off | N (число спикеров)")
-    p.add_argument("--lang", default="auto", help="auto | ru | en")
+    p.add_argument("--speakers", default="auto", help="auto | off | N | min-max (2-4, 2+)")
+    p.add_argument("--lang", default="auto", help="auto | ru | en | код языка (de, fr, es, ...)")
     p.add_argument(
         "--engine", default="auto", choices=list(ASR_ENGINES), help="auto | gigaam | parakeet"
     )
