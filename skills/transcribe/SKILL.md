@@ -29,16 +29,20 @@ set `PYTHONPATH`, or call `python -m transcribe`. If missing, reinstall with
 health with `transcribe doctor`.
 
 Language, engine, and speaker count are automatic; run `transcribe --help` for
-flags. Run long jobs in the background; with multiple sources, exit 1 means at
-least one failed — report which ones.
+flags (`--speakers 2-4`, `--channels auto|mono|split`, `--vocab PATH`, `--denoise`).
+Enroll/manage speaker voiceprints (`~/.config/transcribe/voices.json`) with
+`transcribe voice add|list|remove` and domain aliases via `~/.config/transcribe/vocab.txt`.
+Run long jobs in the background; with multiple sources, exit 1 means at least one
+failed — report which ones.
 
-Allow read/write access to these cache paths; CoreML/E5RT diarization or
+Allow read/write access to these cache/config paths; CoreML/E5RT diarization or
 HuggingFace loading can fail inside a restricted sandbox otherwise:
 
 - `~/Library/Application Support/FluidAudio`
 - `~/Library/Caches/fluidaudiocli`
 - `~/.cache/huggingface`
 - `~/.cache/transcribe`
+- `~/.config/transcribe`
 
 ## Results
 

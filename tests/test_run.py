@@ -600,3 +600,109 @@ def test_vocab_and_voiceprint_integration(monkeypatch, tmp_path):
     manifest_nv = json.loads(res_no_voice.manifest.read_text(encoding="utf-8"))
     assert "S1" in manifest_nv["speaker_embeddings"]
     assert "vocab_terms" not in manifest_nv
+
+
+def _write_stereo_wav(path: Path, left: list[int], right: list[int], rate: int = 16000) -> None:
+    interleaved = array("h", [s for pair in zip(left, right, strict=True) for s in pair])
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(interleaved.tobytes())
+
+
+def test_independent_stereo_detection_and_split_errors(tmp_path):
+    rate = 16000
+    tone = [6000 if (i // 8) % 2 == 0 else -6000 for i in range(rate * 4)]
+    dual_mono = tmp_path / "dual_mono.wav"
+    _write_stereo_wav(dual_mono, tone, tone, rate)
+    assert tr._is_independent_stereo(dual_mono) is False
+
+    right_soft = [int(x * 0.8) for x in tone]
+    correlated = tmp_path / "corr.wav"
+    _write_stereo_wav(correlated, tone, right_soft, rate)
+    assert tr._is_independent_stereo(correlated) is False
+
+    half = rate * 2
+    ind_l = tone[:half] + [0] * half
+    ind_r = [0] * half + tone[:half]
+    indep = tmp_path / "indep.wav"
+    _write_stereo_wav(indep, ind_l, ind_r, rate)
+    assert tr._is_independent_stereo(indep) is True
+
+    mono = tmp_path / "mono.wav"
+    with wave.open(str(mono), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(b"\0\0" * rate)
+    with pytest.raises(RunError, match="2-канальное стерео"):
+        tr._should_split(mono, "split", tmp_path, False)
+
+
+def test_channels_split_and_denoise(monkeypatch, tmp_path):
+    src = tmp_path / "ready.wav"
+    with wave.open(str(src), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\0\0" * 16000)
+    (tmp_path / "engine").write_text("x")
+    monkeypatch.setattr(tr, "FLUID", tmp_path / "engine")
+    monkeypatch.setattr("shutil.which", lambda tool: "/usr/bin/" + tool)
+
+    ff_cmds = []
+
+    def fake_run_cmd(cmd, label, cancel=None):
+        ff_cmds.append(list(cmd))
+        Path(cmd[-1]).write_bytes(src.read_bytes())
+        return ""
+
+    monkeypatch.setattr(tr, "_run_cmd", fake_run_cmd)
+    monkeypatch.setattr(
+        tr,
+        "_transcribe",
+        lambda wav, **kw: (
+            ({"start": 0.0, "end": 1.0, "text": "чистый звук"},),
+            GigaAm(lang="ru"),
+            DiarSkipped(),
+            "ru",
+            0.2,
+        ),
+    )
+    res_dn = run(src, out=tmp_path / "dn", opts=RunOptions(speakers="off", denoise=True))
+    assert any(tr.DENOISE_FILTER in c for c in ff_cmds)
+    assert json.loads(res_dn.manifest.read_text())["denoise"] is True
+
+    left = tmp_path / "l.wav"
+    right = tmp_path / "r.wav"
+    left.write_bytes(b"l")
+    right.write_bytes(b"r")
+    monkeypatch.setattr(
+        tr,
+        "_prepare_media",
+        lambda s, wd, channels="auto", denoise=False: tr.PreparedAudio(
+            left, right, "call", 0.1, 3.0
+        ),
+    )
+    monkeypatch.setattr(tr, "_resolve_target", lambda wav, plan: GigaAm(lang="ru"))
+    monkeypatch.setattr(
+        tr,
+        "_run_asr",
+        lambda binary, wav, target, vocab_entries=(): (
+            (
+                (
+                    {"start": 0.0, "end": 1.5, "text": "Левый"},
+                    {"start": 1.6, "end": 2.4, "text": "тут."},
+                )
+                if wav == left
+                else ({"start": 1.0, "end": 2.8, "text": "Правый перебил."},)
+            ),
+            None,
+        ),
+    )
+    res_split = run(src, out=tmp_path / "split", opts=RunOptions(speakers="off", channels="auto"))
+    md = res_split.transcript_md.read_text(encoding="utf-8")
+    man = json.loads(res_split.manifest.read_text(encoding="utf-8"))
+    assert man["channels"] == "split" and man["speakers"] == 2
+    assert "CH1 (+CH2)" in md and "Правый перебил." in md

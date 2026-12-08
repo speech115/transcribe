@@ -16,6 +16,7 @@ from typing import Literal, TypeAlias, cast
 
 from .run import (
     ASR_ENGINES,
+    CHANNELS,
     FLUID,
     RunError,
     RunOptions,
@@ -127,6 +128,8 @@ def parse_cli(argv: list[str] | None = None) -> CliCommand:
     p.add_argument("--vocab", default=None, help="файл словаря терминов")
     p.add_argument("--no-vocab", action="store_true", help="не использовать словарь")
     p.add_argument("--no-voices", action="store_true", help="не подставлять имена по голосу")
+    p.add_argument("--channels", default="auto", choices=list(CHANNELS), help="auto | mono | split")
+    p.add_argument("--denoise", action="store_true", help="шумодав и выравнивание громкости")
     args = p.parse_args(argv)
     if args.inputs and args.inputs[0] in ("doctor", "skill"):
         if len(args.inputs) != 1:
@@ -149,6 +152,8 @@ def parse_cli(argv: list[str] | None = None) -> CliCommand:
         Path(args.vocab) if args.vocab else None,
         args.no_vocab,
         not args.no_voices,
+        args.channels,
+        args.denoise,
     )
     return TranscribeCmd(
         tuple(args.inputs),
