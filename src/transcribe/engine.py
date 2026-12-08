@@ -200,19 +200,9 @@ def _read_audio_16k(wav: Path):
     return load_audio(str(wav))
 
 
-def _transcribe_gigaam_fast(
-    wav: Path,
-    model: Any,
-    tokenizer: Any,
-    vad: Any,
-    *,
-    language: str | None,
-    batch_size: int,
-) -> list[dict]:
-    import mlx.core as mx
+def _prepare_gigaam_chunks(wav: Path, vad: Any) -> tuple[Any, list[tuple[int, dict]]]:
     import numpy as np
-    from gigaam_mlx.audio import WIN_LENGTH, compute_mel
-    from gigaam_mlx.timestamps import compute_frame_shift, frames_to_words
+    from gigaam_mlx.audio import WIN_LENGTH
     from gigaam_mlx.vad import segment_audio_vad
 
     audio = _read_audio_16k(wav)
@@ -223,6 +213,98 @@ def _transcribe_gigaam_fast(
         if len(chunk_audio) < WIN_LENGTH or float(np.max(np.abs(chunk_audio))) < 1e-4:
             continue
         valid_chunks.append((orig_idx, chunk))
+    return audio, valid_chunks
+
+
+def _encode_and_decode_batch(model: Any, mels: list[Any], encode_kwargs: dict[str, Any]) -> tuple[list[int], list[Any]]:
+    import mlx.core as mx
+    import numpy as np
+
+    if len(mels) == 1:
+        encoded, seq_len = model.encode(mx.array(mels[0][np.newaxis]), **encode_kwargs)
+        mx.eval(encoded)
+        seq_lens = [int(seq_len)]
+        decoded = [model.decode_with_timestamps(encoded, seq_lens[0])]
+        return seq_lens, decoded
+
+    mel_lens = [m.shape[0] for m in mels]
+    pad_t = ((max(mel_lens) + 127) // 128) * 128
+    n_mels = mels[0].shape[1]
+    batch_np = np.zeros((len(mels), pad_t, n_mels), dtype=np.float32)
+    for j, m in enumerate(mels):
+        batch_np[j, : m.shape[0], :] = m
+    encoded, out_lens = model.encode(
+        mx.array(batch_np),
+        lengths=mx.array(mel_lens, dtype=mx.int32),
+        **encode_kwargs,
+    )
+    mx.eval(encoded, out_lens)
+    seq_lens = [int(v) for v in out_lens.tolist()]
+    decoded = model.decode_batch(encoded, seq_lens)
+    return seq_lens, decoded
+
+
+def _select_probe_chunks(valid_chunks: list[tuple[int, dict]], max_chunks: int = 3) -> list[tuple[int, dict]]:
+    if not valid_chunks:
+        return []
+    candidates = [item for item in valid_chunks if (item[1]["end_sec"] - item[1]["start_sec"]) >= 1.0]
+    if not candidates:
+        candidates = valid_chunks
+    n = len(candidates)
+    if n <= max_chunks:
+        return list(candidates)
+    indices = sorted({0, n // 2, n - 1})
+    return [candidates[i] for i in indices[:max_chunks]]
+
+
+_EN_STOPWORDS = frozenset({
+    "the", "be", "to", "of", "and", "a", "in", "that", "have", "i",
+    "it", "for", "not", "on", "with", "he", "as", "you", "do", "at",
+    "this", "but", "his", "by", "from", "they", "we", "say", "her", "she",
+    "or", "an", "will", "my", "one", "all", "would", "there", "their", "what",
+    "so", "up", "out", "if", "about", "who", "get", "which", "go", "me",
+    "is", "are", "was", "were", "can", "your", "has", "had", "no", "yes",
+})
+
+
+def _classify_probe_language(text: str) -> str:
+    """Classify short probe transcript as 'ru', 'en', or 'auto' for ASR routing."""
+    cyr = len(re.findall(r"[А-Яа-яЁё]", text or ""))
+    lat = len(re.findall(r"[A-Za-z]", text or ""))
+    total = cyr + lat
+    if total < 30:
+        return "auto"
+    if cyr >= 15 and (cyr / total) >= 0.20:
+        return "ru"
+    if (cyr / total) < 0.05:
+        diac = len(re.findall(r"[À-ÖØ-öø-ÿĀ-ž]", text or ""))
+        words = re.findall(r"[a-z]+", (text or "").lower())
+        if len(words) >= 8 and (diac / max(lat, 1)) < 0.02:
+            stop_ratio = sum(1 for w in words if w in _EN_STOPWORDS) / len(words)
+            if stop_ratio >= 0.20:
+                return "en"
+    return "auto"
+
+
+def _transcribe_gigaam_fast(
+    wav: Path,
+    model: Any,
+    tokenizer: Any,
+    vad: Any,
+    *,
+    language: str | None,
+    batch_size: int,
+    preloaded_audio: Any = None,
+    preloaded_chunks: list[tuple[int, dict]] | None = None,
+) -> list[dict]:
+    import mlx.core as mx
+    from gigaam_mlx.audio import compute_mel
+    from gigaam_mlx.timestamps import compute_frame_shift, frames_to_words
+
+    if preloaded_audio is not None and preloaded_chunks is not None:
+        audio, valid_chunks = preloaded_audio, preloaded_chunks
+    else:
+        audio, valid_chunks = _prepare_gigaam_chunks(wav, vad)
     if not valid_chunks:
         return []
 
@@ -237,7 +319,7 @@ def _transcribe_gigaam_fast(
     try:
         for b_idx, b_start in enumerate(range(0, len(ordered), batch_size)):
             batch_items = ordered[b_start : b_start + batch_size]
-            prepared: list[tuple[int, dict, np.ndarray]] = []
+            prepared: list[tuple[int, dict, Any]] = []
             for orig_idx, chunk in batch_items:
                 mel = compute_mel(audio[chunk["start_sample"]:chunk["end_sample"]])
                 if mel.shape[0] > 0:
@@ -245,27 +327,7 @@ def _transcribe_gigaam_fast(
             if not prepared:
                 continue
 
-            if len(prepared) == 1:
-                orig_idx, chunk, mel = prepared[0]
-                encoded, seq_len = model.encode(mx.array(mel[np.newaxis]), **encode_kwargs)
-                mx.eval(encoded)
-                seq_lens = [int(seq_len)]
-                decoded = [model.decode_with_timestamps(encoded, seq_lens[0])]
-            else:
-                mel_lens = [m.shape[0] for _, _, m in prepared]
-                pad_t = ((max(mel_lens) + 127) // 128) * 128
-                n_mels = prepared[0][2].shape[1]
-                batch_np = np.zeros((len(prepared), pad_t, n_mels), dtype=np.float32)
-                for j, (_, _, m) in enumerate(prepared):
-                    batch_np[j, : m.shape[0], :] = m
-                encoded, out_lens = model.encode(
-                    mx.array(batch_np),
-                    lengths=mx.array(mel_lens, dtype=mx.int32),
-                    **encode_kwargs,
-                )
-                mx.eval(encoded, out_lens)
-                seq_lens = [int(v) for v in out_lens.tolist()]
-                decoded = model.decode_batch(encoded, seq_lens)
+            seq_lens, decoded = _encode_and_decode_batch(model, [m for _, _, m in prepared], encode_kwargs)
 
             for (orig_idx, chunk, _), (tokens, frames), seq_len in zip(prepared, decoded, seq_lens):
                 text = tokenizer.decode(list(tokens))
@@ -334,6 +396,8 @@ class Transcript:
     diar_status: str = "skipped"
     diar_error: str | None = None
     precision: str | None = None
+    asr_engine: str | None = None
+    asr_model: str | None = None
 
 
 class FluidAudioEngine:
@@ -354,6 +418,21 @@ class FluidAudioEngine:
                    on_stage: Callable[[str], None] | None = None) -> Transcript:
         num_speakers = parse_speakers(speakers)
         resolved_engine, resolved_model = resolve_asr_target(self.asr_engine, self.model, lang)
+        effective_lang = lang
+        preloaded_audio = None
+        preloaded_chunks = None
+
+        if self.asr_engine == "auto" and self.model == "auto" and lang == "auto":
+            detected, preloaded_audio, preloaded_chunks = self._probe_gigaam_language(wav, resolved_model)
+            if detected == "en":
+                resolved_engine, resolved_model = "parakeet", "v3"
+                effective_lang = "en"
+                preloaded_audio = None
+                preloaded_chunks = None
+            elif detected == "ru":
+                resolved_engine, resolved_model = "gigaam", "multilingual_v2"
+                effective_lang = "ru"
+
         diar_s = None
         # MLX runs on Metal GPU; keep FluidAudio offline diarizer off-GPU so both overlap cleanly.
         parallel = num_speakers is not None and (
@@ -386,11 +465,20 @@ class FluidAudioEngine:
                     on_stage("asr")
                 t0_asr = time.perf_counter()
                 if resolved_engine == "gigaam":
-                    asr_data = self._run_gigaam(wav, resolved_model, lang)
+                    if preloaded_audio is not None and preloaded_chunks is not None:
+                        asr_data = self._run_gigaam(
+                            wav,
+                            resolved_model,
+                            effective_lang,
+                            preloaded_audio=preloaded_audio,
+                            preloaded_chunks=preloaded_chunks,
+                        )
+                    else:
+                        asr_data = self._run_gigaam(wav, resolved_model, effective_lang)
                     asr_s = time.perf_counter() - t0_asr
                     words = _normalize_gigaam_words(asr_data)
                 else:
-                    asr_data = self._run_transcribe(wav, lang)
+                    asr_data = self._run_transcribe(wav, effective_lang)
                     asr_s = time.perf_counter() - t0_asr
                     words = _normalize_words(asr_data)
                 if not words:
@@ -418,7 +506,7 @@ class FluidAudioEngine:
                 cancel.set()
         n_speakers = max(n_speakers, 1)
 
-        lang_out = _resolve_language(lang, asr_data.get("language"), " ".join(w["text"] for w in words))
+        lang_out = _resolve_language(effective_lang, asr_data.get("language"), " ".join(w["text"] for w in words))
         multi = n_speakers > 1
         asr_label = (
             f"gigaam-mlx-{resolved_model}"
@@ -434,9 +522,47 @@ class FluidAudioEngine:
                           diar_mode=(self.diar_mode if speakers != "off" else None),
                           diar_status=diar_status, diar_error=diar_error,
                           precision=(resolve_gigaam_precision(resolved_model, self.gigaam_precision)
-                                     if resolved_engine == "gigaam" else None))
+                                     if resolved_engine == "gigaam" else None),
+                          asr_engine=resolved_engine,
+                          asr_model=resolved_model)
 
-    def _run_gigaam(self, wav: Path, model_name: str, lang: str) -> dict:
+    def _probe_gigaam_language(
+        self, wav: Path, model_name: str
+    ) -> tuple[str, Any, list[tuple[int, dict]]]:
+        import mlx.core as mx
+        from gigaam_mlx.audio import compute_mel
+
+        eff_precision = resolve_gigaam_precision(model_name, self.gigaam_precision)
+        model, tokenizer, vad = _load_gigaam_bundle(model_name, eff_precision)
+        audio, valid_chunks = _prepare_gigaam_chunks(wav, vad)
+        probe_items = _select_probe_chunks(valid_chunks, max_chunks=3)
+        if not probe_items:
+            return "auto", audio, valid_chunks
+        mels = [
+            compute_mel(audio[chunk["start_sample"]:chunk["end_sample"]])
+            for _, chunk in probe_items
+        ]
+        mels = [m for m in mels if m.shape[0] > 0]
+        if not mels:
+            return "auto", audio, valid_chunks
+        has_lang = getattr(model, "language_embedding", None) is not None
+        encode_kwargs = {"language": "auto"} if has_lang else {}
+        try:
+            _, decoded = _encode_and_decode_batch(model, mels, encode_kwargs)
+            probe_text = " ".join(tokenizer.decode(list(tokens)).strip() for tokens, _ in decoded)
+        finally:
+            mx.clear_cache()
+        return _classify_probe_language(probe_text), audio, valid_chunks
+
+    def _run_gigaam(
+        self,
+        wav: Path,
+        model_name: str,
+        lang: str,
+        *,
+        preloaded_audio: Any = None,
+        preloaded_chunks: list[tuple[int, dict]] | None = None,
+    ) -> dict:
         eff_precision = resolve_gigaam_precision(model_name, self.gigaam_precision)
         model, tokenizer, vad = _load_gigaam_bundle(model_name, eff_precision)
         language = _gigaam_language_arg(model_name, lang)
@@ -449,6 +575,8 @@ class FluidAudioEngine:
                 vad,
                 language=language,
                 batch_size=batch_size,
+                preloaded_audio=preloaded_audio,
+                preloaded_chunks=preloaded_chunks,
             )
         except EngineError:
             raise

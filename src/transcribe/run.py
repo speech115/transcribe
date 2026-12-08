@@ -389,7 +389,7 @@ def run(input, *, out: Path | None = None, out_root: Path | None = None,
         if precision not in GIGAAM_PRECISIONS:
             raise RunError(f"неподдерживаемая точность: {precision}")
         resolved_engine, resolved_model = resolve_asr_target(asr_engine, asr_model, lang)
-        if (resolved_engine == "parakeet" or speakers != "off") and not FLUID.is_file():
+        if (asr_engine == "auto" or resolved_engine == "parakeet" or speakers != "off") and not FLUID.is_file():
             raise RunError(f"не найден движок: {FLUID}")
         if not shutil.which("ffmpeg"):
             raise RunError("требуется ffmpeg")
@@ -436,9 +436,9 @@ def run(input, *, out: Path | None = None, out_root: Path | None = None,
 
         engine = FluidAudioEngine(
             binary=FLUID,
-            model=resolved_model,
+            model=asr_model,
             diar_mode=diar_mode,
-            asr_engine=resolved_engine,
+            asr_engine=asr_engine,
             gigaam_precision=precision,
         )
         result = engine.transcribe(wav, lang=lang, speakers=speakers, on_stage=on_stage)
@@ -469,8 +469,10 @@ def run(input, *, out: Path | None = None, out_root: Path | None = None,
 
         rtf = round(duration / result.asr_s, 1) if duration > 0 and result.asr_s > 0 else None
         manifest = {**meta, "out_dir": str(out_dir), "timings_s": timings,
-                    "asr_rtf": rtf, "asr_engine": resolved_engine,
-                    "asr_model": resolved_model, "asr_precision": getattr(result, "precision", None),
+                    "asr_rtf": rtf,
+                    "asr_engine": getattr(result, "asr_engine", None) or resolved_engine,
+                    "asr_model": getattr(result, "asr_model", None) or resolved_model,
+                    "asr_precision": getattr(result, "precision", None),
                     "diar_mode": result.diar_mode,
                     "speakers_arg": speakers, "words": len(words), "turns": len(turns),
                     "engine_binary": str(FLUID), "diarization": {

@@ -6,6 +6,7 @@ import pytest
 from transcribe.engine import (
     EngineError,
     FluidAudioEngine,
+    _classify_probe_language,
     _normalize_diar,
     _normalize_gigaam_words,
     _normalize_words,
@@ -204,3 +205,55 @@ def test_resolve_gigaam_precision():
     assert resolve_gigaam_precision("multilingual_v2", "fp16") == "fp16"
     with pytest.raises(EngineError, match="точность"):
         resolve_gigaam_precision("multilingual_v2", "int4")
+
+
+def test_classify_probe_language():
+    assert _classify_probe_language("And so my fellow Americans ask not what your country can do for you.") == "en"
+    assert _classify_probe_language("Мы сегодня тестировали наш пайплайн транскрибации и диаризации.") == "ru"
+    assert _classify_probe_language("Мы деплоили сервис в Kubernetes и проверяли latency через Grafana.") == "ru"
+    assert _classify_probe_language("Das ist ein deutscher Satz mit vielen schönen Wörtern über Straßen.") == "auto"
+    assert _classify_probe_language("Bonjour tout le monde, c'est très bien pour la démonstration.") == "auto"
+    assert _classify_probe_language("hi") == "auto"
+
+
+def test_auto_mode_probes_language_and_routes_en_or_ru(monkeypatch, tmp_path):
+    wav = tmp_path / "clip.wav"
+    wav.write_bytes(b"wav")
+
+    # 1. Pure English detected -> Parakeet v3 + sequential offline diarization
+    eng_en = FluidAudioEngine(binary=Path("engine"), model="auto", diar_mode="offline", asr_engine="auto")
+    diar_calls_en = []
+    monkeypatch.setattr(eng_en, "_probe_gigaam_language", lambda w, m: ("en", b"aud", []))
+    monkeypatch.setattr(eng_en, "_run_transcribe", lambda w, l: (
+        assert_eq(l, "en"),
+        {"wordTimings": [{"startTime": 0, "endTime": 1, "word": "hello"}], "language": "en"},
+    )[1])
+    monkeypatch.setattr(eng_en, "_run_process", lambda w, n, **kw: (
+        diar_calls_en.append(kw) or {"segments": [{"startTimeSeconds": 0, "endTimeSeconds": 1, "speakerId": "a"}]}
+    ))
+    tr_en = eng_en.transcribe(wav, lang="auto", speakers="auto")
+    assert tr_en.asr_engine == "parakeet" and tr_en.asr_model == "v3"
+    assert tr_en.language == "en"
+    assert diar_calls_en == [{"cancel": None}]
+
+    # 2. Russian detected -> GigaAM multilingual_v2 with ru-en + parallel ANE offline diarization
+    eng_ru = FluidAudioEngine(binary=Path("engine"), model="auto", diar_mode="offline", asr_engine="auto")
+    seen_gigaam = {}
+    diar_calls_ru = []
+    monkeypatch.setattr(eng_ru, "_probe_gigaam_language", lambda w, m: ("ru", "PRE_AUDIO", [(0, {"start_sec": 0, "end_sec": 1})]))
+    def fake_gigaam(w, m, l, **kw):
+        seen_gigaam.update({"model": m, "lang": l, **kw})
+        return {"segments": [{"words": [{"start": 0.0, "end": 0.5, "text": "Привет, это тест распознавания речи."}]}]}
+    monkeypatch.setattr(eng_ru, "_run_gigaam", fake_gigaam)
+    monkeypatch.setattr(eng_ru, "_run_process", lambda w, n, **kw: (
+        diar_calls_ru.append(kw) or {"segments": [{"startTimeSeconds": 0, "endTimeSeconds": 1, "speakerId": "a"}]}
+    ))
+    tr_ru = eng_ru.transcribe(wav, lang="auto", speakers="auto")
+    assert tr_ru.asr_engine == "gigaam" and tr_ru.asr_model == "multilingual_v2"
+    assert seen_gigaam["lang"] == "ru" and seen_gigaam["preloaded_audio"] == "PRE_AUDIO"
+    assert diar_calls_ru[0]["compute_units"] == "ane" and diar_calls_ru[0]["cancel"] is not None
+
+
+def assert_eq(a, b):
+    assert a == b
+    return True

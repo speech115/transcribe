@@ -31,10 +31,11 @@ repair the installation with
 `uv tool install git+https://github.com/speech115/transcribe.git`. Run
 `transcribe doctor` when installation health is unclear.
 
-Language, engine, and speaker count are automatic (`auto` uses `GigaAM-Multilingual-v2`
-INT8 on Metal GPU for `ru`/`auto` with `ru-en` code-switching, `FluidAudio Parakeet v3`
-on ANE for explicit `--lang en`, and `FluidAudio offline` VBx diarization). Use these
-flags only when needed:
+Language, engine, and speaker count are automatic (`auto` runs a fast language probe
+and automatically routes pure English to `FluidAudio Parakeet v3` on ANE, Russian /
+RU+EN code-switching to `GigaAM-Multilingual-v2` INT8 `ru-en` on Metal GPU, and
+other languages to `GigaAM-Multilingual-v2` `auto`, paired with `FluidAudio offline`
+VBx diarization). Use these flags only when needed:
 
 - `--lang ru|en|auto`, `--speakers off|auto|N`
 - `--engine auto|gigaam|parakeet`, `--asr-model auto|multilingual_v2|v4_rnnt|v4_ctc|ultra|v3|v2`
