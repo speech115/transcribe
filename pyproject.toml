@@ -52,6 +52,7 @@ max-returns = 6
 
 [tool.ruff.lint.per-file-ignores]
 "src/transcribe/cli.py" = ["T201"]
+"scripts/*" = ["T201"]
 "tests/*" = ["ANN", "ARG", "C901", "PLR0912", "PLR0913", "PLR0915", "T201"]
 "setup.py" = ["ANN"]
 

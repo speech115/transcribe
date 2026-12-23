@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Эталонный набор</title>
+<style>
+  :root { color-scheme: light dark; --line: light-dark(#ddd, #3a3a3a); --dim: light-dark(#666, #a0a0a0); --on: light-dark(#eaf2ff, #1d2b40); }
+  body { font: 16px/1.5 system-ui; margin: 0 auto; max-width: 860px; padding: 0 16px 120px; }
+  header { position: sticky; top: 0; background: Canvas; padding: 12px 0; border-bottom: 1px solid var(--line); z-index: 1; }
+  nav { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+  button, select, input, textarea { font: inherit; }
+  nav button[aria-current=true] { font-weight: 700; outline: 2px solid; }
+  audio { width: 100%; }
+  .bar { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+  .dim { color: var(--dim); font-size: 14px; }
+  .turn { display: grid; grid-template-columns: 74px 76px 1fr 32px; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--line); align-items: start; }
+  .turn.on { background: var(--on); }
+  textarea { width: 100%; box-sizing: border-box; resize: none; field-sizing: content; }
+  .second { grid-column: 3; }
+</style>
+<header>
+  <nav id="nav"></nav>
+  <audio id="audio" controls></audio>
+  <div class="bar">
+    <label>Скорость <select id="rate"><option>0.75<option selected>1<option>1.25<option>1.5</select></label>
+    <label><input type="checkbox" id="done"> Фрагмент выверен</label>
+    <span id="state" class="dim" role="status"></span>
+  </div>
+  <div class="dim">Esc — пауза и пуск · Enter — разделить реплику в месте курсора · Backspace в начале — склеить с предыдущей</div>
+</header>
+<p id="note" class="dim"></p>
+<main id="turns"></main>
+<script>
+const $ = id => document.getElementById(id)
+const audio = $('audio')
+let name, data, timer, opening, saving = Promise.resolve()
+const clock = s => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0')
+const ends = i => data.turns[i + 1]?.start ?? Infinity
+
+function save() {
+  clearTimeout(timer); timer = null
+  const url = '/clip/' + name, body = JSON.stringify({ done: data.done, turns: data.turns })
+  saving = saving.then(async () => {
+    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body })
+    if (!r.ok) throw new Error(r.status)
+    $('state').textContent = 'Сохранено'
+  }).catch(() => { $('state').textContent = 'Не сохранилось: сервер не отвечает' })
+  return saving
+}
+function changed() { $('state').textContent = 'Сохраняю…'; clearTimeout(timer); timer = setTimeout(save, 500) }
+
+function render(focus, caret = 0) {
+  $('turns').replaceChildren(...data.turns.map((t, i) => {
+    const row = document.createElement('div'); row.className = 'turn'
+    const play = document.createElement('button'); play.textContent = '▶ ' + clock(t.start)
+    play.onclick = () => { audio.currentTime = t.start; audio.play() }
+    const who = document.createElement('select'); who.ariaLabel = 'Спикер'
+    const labels = new Set(['S1', 'S2', 'S3', 'S4', 'S5', 'S6', ...data.turns.map(x => x.speaker)])
+    for (const l of labels) who.add(new Option(l, l, false, l === t.speaker))
+    who.onchange = () => { t.speaker = who.value; changed() }
+    const text = document.createElement('textarea'); text.value = t.text; text.rows = 1; text.ariaLabel = 'Текст'
+    text.oninput = () => { t.text = text.value; changed() }
+    text.onkeydown = e => {
+      const at = text.selectionStart
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault()
+        const now = audio.currentTime, end = Math.min(ends(i), audio.duration || Infinity)
+        const guess = t.start + (end - t.start) * at / Math.max(t.text.length, 1)
+        const start = now > t.start && now < end ? now : guess
+        data.turns.splice(i + 1, 0, { speaker: t.speaker, start: +start.toFixed(2), text: t.text.slice(at).trim() })
+        t.text = t.text.slice(0, at).trim(); changed(); render(i + 1)
+      } else if (e.key === 'Backspace' && i && !at && !text.selectionEnd) {
+        e.preventDefault()
+        const prev = data.turns[i - 1], size = prev.text.length
+        prev.text = (prev.text + ' ' + t.text).trim(); data.turns.splice(i, 1); changed(); render(i - 1, size)
+      }
+    }
+    const del = document.createElement('button'); del.textContent = '×'; del.ariaLabel = 'Удалить реплику'
+    del.onclick = () => { data.turns.splice(i, 1); changed(); render() }
+    const second = document.createElement('div'); second.className = 'second dim'
+    const from = i ? t.start : 0
+    second.textContent = 'Второй движок: ' + (data.second.filter(w => w.start >= from - .05 && w.start < ends(i) - .05).map(w => w.text.trim()).join(' ') || '—')
+    row.append(play, who, text, del, second)
+    if (i === focus) queueMicrotask(() => { text.focus(); text.setSelectionRange(caret, caret) })
+    return row
+  }))
+}
+audio.ontimeupdate = () => [...$('turns').children].forEach((r, i) =>
+  r.classList.toggle('on', audio.currentTime >= data.turns[i].start && audio.currentTime < ends(i)))
+$('rate').onchange = () => { audio.playbackRate = audio.defaultPlaybackRate = +$('rate').value }
+$('done').onchange = async () => { data.done = $('done').checked; await save(); nav() }
+addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefault(); audio.paused ? audio.play() : audio.pause() } })
+addEventListener('beforeunload', e => { if (timer) { save(); e.preventDefault() } })
+
+async function nav() {
+  const list = await (await fetch('/clips')).json()
+  $('nav').replaceChildren(...list.map(c => {
+    const b = document.createElement('button'); b.textContent = (c.done ? '✓ ' : '') + c.name
+    b.setAttribute('aria-current', c.name === name); b.onclick = () => open_(c.name); return b
+  }))
+  return list
+}
+async function open_(next) {
+  opening = next; audio.pause()
+  if (timer) await save()
+  await saving
+  const [clip, sound] = await Promise.all([
+    fetch('/clip/' + next).then(r => r.json()), fetch('/audio/' + next).then(r => r.blob())])
+  if (opening !== next) return
+  if (timer) await save()
+  name = next; data = clip
+  // A blob keeps seeking working without HTTP range support.
+  URL.revokeObjectURL(audio.src)
+  audio.src = URL.createObjectURL(sound)
+  $('note').textContent = data.note; $('done').checked = data.done; $('state').textContent = ''
+  render(); nav(); scrollTo(0, 0)
+}
+nav().then(l => l.length && open_((l.find(c => !c.done) ?? l[0]).name))
+</script>
+</html>
