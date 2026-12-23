@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import sys
 import types
 import wave
@@ -236,13 +237,54 @@ def test_naming_format_and_youtube(monkeypatch, tmp_path):
         normalize_formats("ass")
 
     monkeypatch.setattr("transcribe.run.shutil.which", lambda tool: "/usr/bin/yt-dlp")
+    cmds = []
     monkeypatch.setattr(
         tr,
         "_run_cmd",
-        lambda cmd, label: (tmp_path / "yt_audio.webm").write_bytes(b"audio") and "A real title\n",
+        lambda cmd, label: (
+            cmds.append(cmd)
+            or ((tmp_path / "yt_audio.webm").write_bytes(b"audio") and "A real title\n")
+        ),
     )
-    path, title = _fetch_youtube_audio("https://youtu.be/id", tmp_path)
+    path, title = _fetch_youtube_audio("https://youtu.be/id?list=PL1", tmp_path)
     assert path.name == "yt_audio.webm" and title == "A real title"
+    assert "--no-playlist" in cmds[0]
+    with pytest.raises(RunError, match="плейлисты"):
+        tr.parse_source("https://www.youtube.com/playlist?list=PL1")
+
+
+@pytest.mark.parametrize("plan", [AutoProbe(), GigaAm(lang="ru")])
+def test_gigaam_load_failure_is_a_run_error(monkeypatch, tmp_path, plan):
+    def broken():
+        raise ValueError("Metal OOM")
+
+    monkeypatch.setattr(tr, "_load_gigaam", broken)
+    with pytest.raises(RunError, match="Metal OOM"):
+        _transcribe(tmp_path / "a.wav", binary=Path("engine"), plan=plan, speakers="off")
+
+
+def test_frontmatter_source_is_quoted(tmp_path):
+    source = tmp_path / 'Созвон: "итоги" #1.mp4'
+    asr = (({"start": 0.0, "end": 1.0, "text": "да"},), GigaAm(lang="ru"), DiarSkipped(), "ru", 0.1)
+    artifacts, _, _ = _build_artifacts(
+        tr.LocalFile(path=source), tmp_path, 1.0, asr, opts=RunOptions(), timing=(0.0, 0.0)
+    )
+    line = artifacts["transcript.md"].splitlines()[1]
+    assert json.loads(line.removeprefix("source: ")) == source.name
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
+def test_stereo_call_with_long_opening_monologue_is_split(tmp_path):
+    rate, tone = 8000, 6000
+    left, right = [], []
+    for i in range(rate * 120):
+        sample = tone if (i // 8) % 2 == 0 else -tone
+        on_left = i < rate * 45 or (i // (rate * 5)) % 2 == 0
+        left.append(sample if on_left else 0)
+        right.append(0 if on_left else sample)
+    call = tmp_path / "call.wav"
+    _write_stereo_wav(call, left, right, rate)
+    assert tr._should_split(call, "auto", tmp_path, False) is True
 
 
 @pytest.mark.parametrize("artifact", tr.ARTIFACT_NAMES)

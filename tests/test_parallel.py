@@ -67,6 +67,23 @@ def test_gigaam_and_ane_diarization_overlap(monkeypatch, tmp_path):
     assert asr_s > 0
 
 
+def test_parallel_diarization_reports_its_own_time(monkeypatch, tmp_path):
+    def slow_diarization(*args, **kwargs):
+        time.sleep(0.2)
+        return {"segments": [{"startTimeSeconds": 0, "endTimeSeconds": 1, "speakerId": "a"}]}
+
+    def slower_asr(wav, lang):
+        time.sleep(0.4)
+        return ({"start": 0.0, "end": 1.0, "text": "привет"},)
+
+    monkeypatch.setattr(tr, "run_diarization", slow_diarization)
+    monkeypatch.setattr(tr, "_run_gigaam", slower_asr)
+    _, _, diar, _, _ = _transcribe(
+        tmp_path / "audio.wav", binary=Path("engine"), plan=GigaAm(lang="ru"), speakers="auto"
+    )
+    assert isinstance(diar, DiarOk) and diar.elapsed_s >= 0.2
+
+
 def test_asr_failure_stops_diarization_and_cleans_temporary_files(monkeypatch, tmp_path):
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
     binary = _engine_script(tmp_path)
