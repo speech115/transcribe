@@ -12,8 +12,9 @@ import tempfile
 import time
 import wave
 from array import array
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import groupby
@@ -361,6 +362,8 @@ def parse_source(raw: str | Path) -> MediaSource:
             host in ("youtube.com", "youtu.be") or host.endswith(".youtube.com")
         ):
             raise RunError("поддерживаются локальные файлы и YouTube-ссылки")
+        if url.path.rstrip("/") == "/playlist":
+            raise RunError("плейлисты не поддерживаются; укажите ссылку на видео")
         return YouTubeUrl(url=text)
     if not (path := Path(raw)).is_file():
         raise RunError(f"файл не найден: {raw}")
@@ -405,6 +408,16 @@ def _hf_snapshot(repo_id: str) -> str:
         return str(hub.snapshot_download(repo_id, local_files_only=True))
     except Exception:
         return str(hub.snapshot_download(repo_id))
+
+
+@contextmanager
+def _gigaam_errors(action: str) -> Generator[None, None, None]:
+    try:
+        yield
+    except RunError:
+        raise
+    except Exception as exc:
+        raise RunError(f"gigaam-mlx ошибка {action}: {exc}") from exc
 
 
 def _load_gigaam() -> tuple[Any, Any, Any]:
@@ -522,9 +535,9 @@ def _probe_language(wav: Path) -> DetectedLang:
 
 
 def _run_gigaam(wav: Path, lang: str) -> tuple[WordTiming, ...]:
-    model, tok, vad = _load_gigaam()
-    gigaam, mx = importlib.import_module("gigaam_mlx"), importlib.import_module("mlx.core")
-    try:
+    with _gigaam_errors("распознавания"):
+        model, tok, vad = _load_gigaam()
+        gigaam, mx = importlib.import_module("gigaam_mlx"), importlib.import_module("mlx.core")
         segs = gigaam.transcribe_file(
             str(wav),
             model=model,
@@ -536,10 +549,6 @@ def _run_gigaam(wav: Path, lang: str) -> tuple[WordTiming, ...]:
             verbose=False,
         )
         mx.clear_cache()
-    except RunError:
-        raise
-    except Exception as exc:
-        raise RunError(f"gigaam-mlx ошибка распознавания: {exc}") from exc
     return _parse_words(
         (
             (w["start"], w["end"], w["text"])
@@ -662,7 +671,8 @@ def _parse_diar_full(
 def _resolve_target(wav: Path, plan: AsrPlan) -> AsrTarget:
     match plan:
         case AutoProbe():
-            det = _probe_language(wav)
+            with _gigaam_errors("определения языка"):
+                det = _probe_language(wav)
             return (
                 Parakeet("parakeet", "en")
                 if det == "en"
@@ -711,20 +721,16 @@ def _apply_voice_renames(
     return segs, embs
 
 
-def _finish_diar(
+def _diarize(
     speakers: SpeakerSpec,
     run_fn: Callable[[], dict[str, Any]],
-    future: Future[dict[str, Any]] | None,
-    on_stage: StageCallback | None,
     voice_store: VoiceStore | None = None,
 ) -> DiarOutcome:
     if speakers == "off":
         return DiarSkipped()
-    if on_stage and (future is None or not future.done()):
-        on_stage("diar")
     t0 = time.perf_counter()
     try:
-        segs, cnt, centroids = _parse_diar_full(future.result() if future is not None else run_fn())
+        segs, cnt, centroids = _parse_diar_full(run_fn())
         segs, embs = _apply_voice_renames(segs, centroids, voice_store or {})
         return DiarOk(
             segments=segs, speakers=cnt, elapsed_s=time.perf_counter() - t0, embeddings=embs
@@ -752,7 +758,7 @@ def _transcribe(
     parallel = speakers != "off" and target.kind == "gigaam"
     cancel = Event()
 
-    def diarize() -> dict[str, Any]:
+    def run_engine() -> dict[str, Any]:
         assert speakers != "off"
         return run_diarization(
             binary,
@@ -762,9 +768,12 @@ def _transcribe(
             compute_units="ane" if parallel else None,
         )
 
+    def diarize() -> DiarOutcome:
+        return _diarize(speakers, run_engine, voice_store)
+
     with ThreadPoolExecutor(max_workers=1) as pool:
         try:
-            future: Future[dict[str, Any]] | None = pool.submit(diarize) if parallel else None
+            future: Future[DiarOutcome] | None = pool.submit(diarize) if parallel else None
             if on_stage:
                 on_stage("asr")
             t0 = time.perf_counter()
@@ -777,7 +786,9 @@ def _transcribe(
             if not raw_words:
                 raise RunError("ASR вернул пустой результат")
             words = apply_vocab_to_words(raw_words, vocab)
-            diar = _finish_diar(speakers, diarize, future, on_stage, voice_store=voice_store)
+            if on_stage and speakers != "off" and (future is None or not future.done()):
+                on_stage("diar")
+            diar = future.result() if future is not None else diarize()
         finally:
             cancel.set()
 
@@ -920,7 +931,8 @@ def merge_words_to_turns(
 def _fetch_youtube_audio(url: str, workdir: Path) -> tuple[Path, str]:
     if not shutil.which("yt-dlp"):
         raise RunError("для YouTube нужен yt-dlp (brew install yt-dlp)")
-    cmd = ["yt-dlp", "--no-simulate", "--print", "after_move:%(title)s", "-f", "bestaudio", "-o"]
+    cmd = ["yt-dlp", "--no-playlist", "--no-simulate", "--print", "after_move:%(title)s"]
+    cmd += ["-f", "bestaudio", "-o"]
     out = _run_cmd([*cmd, str(workdir / "yt_audio.%(ext)s"), url], "yt-dlp")
     files = list(workdir.glob("yt_audio.*"))
     if not files:
@@ -978,7 +990,7 @@ def _is_independent_stereo(stereo_wav: Path) -> bool:
         with wave.open(str(stereo_wav), "rb") as wf:
             if wf.getnchannels() != 2 or wf.getsampwidth() != 2:
                 return False
-            pcm = array("h", wf.readframes(wf.getframerate() * 30))
+            pcm = array("h", wf.readframes(wf.getnframes()))
     except (OSError, EOFError, wave.Error):
         return False
     if sys.byteorder != "little":
@@ -1000,13 +1012,33 @@ def _is_independent_stereo(stereo_wav: Path) -> bool:
     return abs(corr) < 0.25 and left_dom / active >= 0.05 and right_dom / active >= 0.05
 
 
-def _ffmpeg_extract(
-    src: Path, out: Path, *, ac: int, af: str | None = None, limit_s: int = 0
-) -> None:
+def _probe_duration(src: Path) -> float:
+    cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration"]
+    try:
+        dur = float(_run_cmd([*cmd, "-of", "default=nw=1:nk=1", str(src)], "ffprobe"))
+    except (RunError, ValueError):
+        return 0.0
+    return dur if math.isfinite(dur) else 0.0
+
+
+def _extract_stereo_probe(src: Path, out: Path, *, windows: int = 12, win_s: float = 5.0) -> None:
+    """Sample the whole recording: calls often open with a one-sided monologue."""
+    total, duration = windows * win_s, _probe_duration(src)
+    spans = (
+        [(i * (duration - win_s) / (windows - 1), win_s) for i in range(windows)]
+        if duration > total
+        else [(0.0, total)]
+    )
     cmd = ["ffmpeg", "-y", "-loglevel", "error"]
-    if limit_s > 0:
-        cmd += ["-t", str(limit_s)]
-    cmd += ["-i", str(src), "-ar", "16000", "-ac", str(ac)]
+    for start, length in spans:
+        cmd += ["-ss", f"{start:.3f}", "-t", str(length), "-i", str(src)]
+    pads = "".join(f"[{i}:a:0]" for i in range(len(spans)))
+    cmd += ["-filter_complex", f"{pads}concat=n={len(spans)}:v=0:a=1"]
+    _run_cmd([*cmd, "-ar", "16000", "-ac", "2", str(out)], "ffmpeg")
+
+
+def _ffmpeg_extract(src: Path, out: Path, *, ac: int, af: str | None = None) -> None:
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-ar", "16000", "-ac", str(ac)]
     if af:
         cmd += ["-af", af]
     _run_cmd([*cmd, str(out)], "ffmpeg")
@@ -1046,7 +1078,7 @@ def _should_split(src: Path, mode: ChannelMode, workdir: Path, is_youtube: bool)
     if ch != 2:
         return False
     probe = workdir / "stereo_probe.wav"
-    _ffmpeg_extract(src, probe, ac=2, limit_s=30)
+    _extract_stereo_probe(src, probe)
     return _is_independent_stereo(probe)
 
 
@@ -1139,12 +1171,10 @@ def _split_left_identity(
     voice_store: VoiceStore,
 ) -> tuple[tuple[SpeakerSegment, ...], tuple[tuple[str, tuple[float, ...]], ...], float]:
     if speakers != "off" and voice_store and FLUID.is_file() and words_l:
-        out = _finish_diar(
+        out = _diarize(
             "auto",
             lambda: run_diarization(binary, left_wav, 1, compute_units="ane"),
-            None,
-            None,
-            voice_store=voice_store,
+            voice_store,
         )
         if isinstance(out, DiarOk) and out.segments:
             matched = next((s[2] for s in out.segments if s[2] != "S1"), None)
@@ -1166,12 +1196,10 @@ def _split_right_identity(
         r_spk: Literal["auto"] | int | SpeakerRange = (
             max(speakers - 1, 1) if isinstance(speakers, int) else "auto"
         )
-        out = _finish_diar(
+        out = _diarize(
             "auto",
             lambda: run_diarization(binary, right_wav, r_spk, compute_units="ane"),
-            None,
-            None,
-            voice_store=voice_store,
+            voice_store,
         )
         if isinstance(out, DiarOk) and out.segments:
             segs = tuple((st, en, _rename_right_label(sp), q) for st, en, sp, q in out.segments)
@@ -1281,9 +1309,10 @@ def _build_artifacts(
     }
     head = [
         "---",
+        f"source: {json.dumps(meta['source'], ensure_ascii=False)}",
         *(
             f"{k}: {format_duration(duration) if k == 'duration' else meta[k]}"
-            for k in ("source", "duration", "speakers", "language", "engine", "generated")
+            for k in ("duration", "speakers", "language", "engine", "generated")
         ),
         "---",
         "",
