@@ -756,3 +756,55 @@ def test_channels_split_and_denoise(monkeypatch, tmp_path):
     assert "**[00:01 · CH2 (+CH1)]** Правый перебил." in md
     assert tx["turns"][0]["overlap"] == ["CH2"]
     assert tx["turns"][1]["overlap"] == ["CH1"]
+
+
+def _finished_transcript(out_dir: Path) -> None:
+    words = tuple(
+        {"start": s, "end": s + 0.9, "text": x}
+        for s, x in ((0.0, "S1: привет"), (1.0, "S2"), (5.0, "ответ"))
+    )
+    diar = tr.DiarOk(
+        segments=((0.0, 2.0, "S1", 1.0), (1.4, 2.0, "S2", 0.5), (5.0, 6.0, "S2", 1.0)),
+        speakers=2,
+        embeddings=(("S1", (1.0, 0.0)), ("S2", (0.0, 1.0))),
+    )
+    source = tr.LocalFile(path=out_dir / "call.wav")
+    asr = (words, tr.GigaAm("gigaam", "ru"), diar, "ru", 0.1)
+    opts = tr.RunOptions(formats="srt,vtt")
+    artifacts, _, _ = tr._build_artifacts(source, out_dir, 6.0, asr, opts=opts, timing=(0.0, 0.0))
+    tr._publish_artifacts(out_dir, artifacts, overwrite=False)
+
+
+def test_enrolling_from_transcript_names_the_speaker_in_it(tmp_path):
+    out, store = tmp_path / "call", tmp_path / "voices.json"
+    _finished_transcript(out)
+    md = (out / "transcript.md").read_text()
+    assert "· S1 (+S2)]** S1: привет S2" in md
+
+    assert tr.enroll_voice("Аня", out, "S2", store_path=store) == ("S2", 1)
+    assert tr.enroll_voice(" Серёжа ", out, "S1", store_path=store) == ("S1", 1)
+
+    md = (out / "transcript.md").read_text()
+    assert "· Серёжа (+Аня)]** S1: привет S2" in md
+    assert "· Аня]** ответ" in md
+    turns = json.loads((out / "transcript.json").read_text())["turns"]
+    assert [t["speaker"] for t in turns] == ["Серёжа", "Аня"]
+    assert turns[0]["overlap"] == ["Аня"]
+    for name in ("transcript.srt", "transcript.vtt"):
+        cues = (out / name).read_text()
+        assert "\nСерёжа: S1: привет S2" in cues
+        assert "\nАня: ответ" in cues
+    assert set(json.loads((out / "manifest.json").read_text())["speaker_embeddings"]) == {
+        "Серёжа",
+        "Аня",
+    }
+
+
+def test_enrolling_a_name_already_in_transcript_changes_nothing(tmp_path):
+    out, store = tmp_path / "call", tmp_path / "voices.json"
+    _finished_transcript(out)
+    tr.enroll_voice("Аня", out, "S2", store_path=store)
+    before = store.read_text(), (out / "transcript.md").read_text()
+    with pytest.raises(RunError, match="уже есть спикер Аня"):
+        tr.enroll_voice("Аня", out, "S1", store_path=store)
+    assert (store.read_text(), (out / "transcript.md").read_text()) == before

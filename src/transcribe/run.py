@@ -1440,6 +1440,55 @@ def _centroid_from_media(path: Path, speaker: str | None) -> tuple[str, tuple[fl
     return lbl, centroids[lbl]
 
 
+def _rename_in_tag(match: re.Match[str], old: str, new: str) -> str:
+    main, _, rest = match[2].partition(" (+")
+    overlaps = rest.removesuffix(")").split(", ") if rest else []
+    names = [new if label == old else label for label in (main, *overlaps)]
+    tail = f" (+{', '.join(names[1:])})" if overlaps else ""
+    return f"{match[1]}{names[0]}{tail}{match[3]}"
+
+
+def _renamed_transcript(out_dir: Path, old: str, new: str) -> dict[str, str]:
+    """Artifacts of a finished transcript with one speaker label replaced."""
+    if old == new or not (out_dir / "transcript.json").is_file():
+        return {}
+    try:
+        texts = {
+            n: (out_dir / n).read_text(encoding="utf-8")
+            for n in ARTIFACT_NAMES
+            if (out_dir / n).is_file()
+        }
+        data = json.loads(texts["transcript.json"])
+        manifest = json.loads(texts["manifest.json"])
+        items = [*data["turns"], *data["words"]]
+        embs = manifest["speaker_embeddings"]
+        if new in embs or any(i.get("speaker") == new for i in items):
+            raise RunError(f"в {out_dir} уже есть спикер {new}")
+        for item in items:
+            if item.get("speaker") == old:
+                item["speaker"] = new
+            if "overlap" in item:
+                item["overlap"] = [new if s == old else s for s in item["overlap"]]
+        manifest["speaker_embeddings"] = {new if k == old else k: v for k, v in embs.items()}
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise RunError(f"не удалось обновить расшифровку {out_dir}: {exc}") from exc
+    texts["transcript.json"] = json.dumps(data, ensure_ascii=False, indent=2)
+    texts["manifest.json"] = json.dumps(manifest, ensure_ascii=False, indent=2)
+    if md := texts.get("transcript.md"):
+        texts["transcript.md"] = re.sub(
+            r"^(\*\*\[[\d:]+ · )(.+?)(\]\*\* )",
+            lambda m: _rename_in_tag(m, old, new),
+            md,
+            flags=re.MULTILINE,
+        )
+    for name in ("transcript.srt", "transcript.vtt"):
+        if name in texts:
+            texts[name] = re.sub(
+                rf"( --> [^\n]+\n){re.escape(old)}: ", lambda m: f"{m[1]}{new}: ", texts[name]
+            )
+    return texts
+
+
 def enroll_voice(
     name: str,
     source: str | Path,
@@ -1447,14 +1496,19 @@ def enroll_voice(
     *,
     store_path: Path | None = None,
 ) -> tuple[str, int]:
-    path = Path(source).expanduser()
+    name, path = name.strip(), Path(source).expanduser()
+    out_dir, renamed = path if path.is_dir() else path.parent, dict[str, str]()
     if path.is_dir() or path.suffix.lower() == ".json":
         lbl, vec = _centroid_from_manifest(path, speaker)
+        if name and (path.is_dir() or path.name == "manifest.json"):
+            renamed = _renamed_transcript(out_dir, lbl, name)
     elif path.is_file():
         lbl, vec = _centroid_from_media(path, speaker)
     else:
         raise RunError(f"источник не найден: {source}")
     samples = upsert_voice(store_path or default_voices_path(), name, vec)
+    if renamed:
+        _publish_artifacts(out_dir, renamed, overwrite=True)
     return lbl, samples
 
 
