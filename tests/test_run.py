@@ -808,3 +808,37 @@ def test_enrolling_a_name_already_in_transcript_changes_nothing(tmp_path):
     with pytest.raises(RunError, match="уже есть спикер Аня"):
         tr.enroll_voice("Аня", out, "S1", store_path=store)
     assert (store.read_text(), (out / "transcript.md").read_text()) == before
+
+
+def test_scan_names_known_voices_and_saved_scan_can_be_enrolled(monkeypatch, tmp_path):
+    from transcribe.voices import upsert_voice
+
+    store, audio, saved = (tmp_path / n for n in ("voices.json", "call.wav", "scan.json"))
+    audio.write_bytes(b"audio")
+    upsert_voice(store, "Серёжа", [1.0, 0.0])
+    segs = ((0.0, 30.0, "S1", 1.0), (30.0, 70.0, "S2", 1.0), (70.0, 80.0, "S1", 1.0))
+    monkeypatch.setattr(
+        tr, "_diarize_media", lambda *_: (segs, {"S1": (1.0, 0.0), "S2": (0.0, 1.0)})
+    )
+    first = tr.scan_voices(audio, store_path=store)
+    assert first["speakers"] == {
+        "S1": {"name": "Серёжа", "seconds": 40.0},
+        "S2": {"name": None, "seconds": 40.0},
+    }
+    saved.write_text(json.dumps(first))
+    tr.enroll_voice("Аня", saved, "S2", store_path=store)
+    audio.unlink()
+    again = tr.scan_voices(saved, store_path=store)
+    assert again["speakers"]["S2"] == {"name": "Аня", "seconds": 40.0}
+    assert again["known_voices"] == ["Аня", "Серёжа"]
+
+
+def test_scan_of_silence_has_no_speakers(monkeypatch, tmp_path):
+    audio = tmp_path / "quiet.wav"
+    audio.write_bytes(b"audio")
+
+    def silent(*_):
+        raise RunError("noSpeechDetected")
+
+    monkeypatch.setattr(tr, "_diarize_media", silent)
+    assert tr.scan_voices(audio, store_path=tmp_path / "v.json")["speakers"] == {}

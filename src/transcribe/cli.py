@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 import shutil
 import sys
 import sysconfig
@@ -28,6 +29,7 @@ from .run import (
     normalize_formats,
     run,
     run_diarization,
+    scan_voices,
 )
 from .voices import default_voices_path, load_voice_store, remove_voice
 
@@ -42,7 +44,7 @@ class TranscribeCmd:
 
 @dataclass(frozen=True, slots=True)
 class VoiceCmd:
-    action: Literal["list", "add", "remove"]
+    action: Literal["list", "add", "scan", "remove"]
     name: str | None = None
     source: str | None = None
     speaker: str | None = None
@@ -99,11 +101,13 @@ def _parse_voice_cmd(args: list[str]) -> VoiceCmd:
     add_p.add_argument("name")
     add_p.add_argument("source")
     add_p.add_argument("--speaker", default=None)
+    scan_p = sub.add_parser("scan", help="JSON: кто говорит в записи, без расшифровки")
+    scan_p.add_argument("source")
     rm_p = sub.add_parser("remove")
     rm_p.add_argument("name")
     ns = p.parse_args(args)
     return VoiceCmd(
-        action=cast(Literal["list", "add", "remove"], ns.action),
+        action=cast(Literal["list", "add", "scan", "remove"], ns.action),
         name=getattr(ns, "name", None),
         source=getattr(ns, "source", None),
         speaker=getattr(ns, "speaker", None),
@@ -212,6 +216,10 @@ def _run_voice_cmd(cmd: VoiceCmd) -> int:
             assert cmd.name and cmd.source
             lbl, samples = enroll_voice(cmd.name, cmd.source, cmd.speaker, store_path=store_path)
             print(f"{cmd.name} <- {lbl} ({samples} sample(s))")
+            return 0
+        case "scan":
+            assert cmd.source
+            print(json.dumps(scan_voices(cmd.source, store_path=store_path), ensure_ascii=False))
             return 0
         case "remove":
             assert cmd.name

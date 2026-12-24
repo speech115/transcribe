@@ -1423,15 +1423,57 @@ def _centroid_from_manifest(path: Path, speaker: str | None) -> tuple[str, list[
     return str(lbl), [float(v) for v in cast(list[Any], vec)]
 
 
-def _centroid_from_media(path: Path, speaker: str | None) -> tuple[str, tuple[float, ...]]:
+def _diarize_media(
+    path: Path, speakers: Literal["auto"] | int
+) -> tuple[tuple[SpeakerSegment, ...], dict[str, tuple[float, ...]]]:
     if not FLUID.is_file():
         raise RunError(f"не найден движок: {FLUID}")
     if not shutil.which("ffmpeg"):
         raise RunError("требуется ffmpeg")
     with tempfile.TemporaryDirectory(prefix="transcribe-voice-") as tmp_dir:
         wav, _, _, _ = _prepare_audio(LocalFile(path=path.resolve()), Path(tmp_dir))
-        data = run_diarization(FLUID, wav, 1 if speaker is None else "auto")
-    _, _, centroids = _parse_diar_full(data)
+        data = run_diarization(FLUID, wav, speakers)
+    segs, _, centroids = _parse_diar_full(data)
+    return segs, centroids
+
+
+def scan_voices(source: str | Path, *, store_path: Path | None = None) -> dict[str, Any]:
+    """Who speaks in a recording, without transcribing it.
+
+    A saved scan (.json) is matched against the current voices again, without the audio.
+    `enroll_voice` accepts the saved scan as a source.
+    """
+    path = Path(source).expanduser()
+    if not path.is_file():
+        raise RunError(f"источник не найден: {source}")
+    seconds: dict[str, float] = {}
+    if path.suffix.lower() == ".json":
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            centroids = {k: tuple(map(float, v)) for k, v in saved["speaker_embeddings"].items()}
+            seconds = {k: float(v["seconds"]) for k, v in saved["speakers"].items()}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise RunError(f"некорректный результат scan {path}: {exc}") from exc
+    else:
+        try:
+            segs, centroids = _diarize_media(path, "auto")
+        except RunError as exc:
+            if "noSpeechDetected" not in str(exc):
+                raise
+            segs, centroids = (), {}
+        for st, en, spk, _ in segs:
+            seconds[spk] = seconds.get(spk, 0.0) + en - st
+    store = load_voice_store(store_path or default_voices_path())
+    names = match_speakers(centroids, store)
+    return {
+        "speakers": {k: {"name": names.get(k), "seconds": round(v, 1)} for k, v in seconds.items()},
+        "speaker_embeddings": {k: [round(x, 5) for x in v] for k, v in centroids.items()},
+        "known_voices": sorted(store),
+    }
+
+
+def _centroid_from_media(path: Path, speaker: str | None) -> tuple[str, tuple[float, ...]]:
+    _, centroids = _diarize_media(path, 1 if speaker is None else "auto")
     if not centroids:
         raise RunError("в аудио не найдены сегменты речи для извлечения голоса")
     lbl = speaker or ("S1" if "S1" in centroids else next(iter(centroids)))

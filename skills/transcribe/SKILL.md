@@ -31,7 +31,7 @@ health with `transcribe doctor`.
 Language, engine, and speaker count are automatic; run `transcribe --help` for
 flags (`--speakers 2-4`, `--channels auto|mono|split`, `--vocab PATH`, `--denoise`).
 Enroll/manage speaker voiceprints (`~/.config/transcribe/voices.json`) with
-`transcribe voice add|list|remove`. `transcribe voice add NAME <transcript-dir> --speaker S1`
+`transcribe voice add|list|scan|remove` (`scan` prints who speaks in a recording as JSON). `transcribe voice add NAME <transcript-dir> --speaker S1`
 also replaces `S1` with the name in that finished transcript, and later calls get the
 name automatically. Enroll a voice only when the user confirms who it is.
 Domain aliases live in `~/.config/transcribe/vocab.txt`.
