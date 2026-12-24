@@ -825,6 +825,7 @@ def test_scan_names_known_voices_and_saved_scan_can_be_enrolled(monkeypatch, tmp
         "S1": {"name": "Серёжа", "seconds": 40.0},
         "S2": {"name": None, "seconds": 40.0},
     }
+    assert first["segments"] == [[0.0, 30.0, "S1"], [30.0, 70.0, "S2"], [70.0, 80.0, "S1"]]
     saved.write_text(json.dumps(first))
     tr.enroll_voice("Аня", saved, "S2", store_path=store)
     audio.unlink()

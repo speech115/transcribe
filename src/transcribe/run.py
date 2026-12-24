@@ -1446,12 +1446,12 @@ def scan_voices(source: str | Path, *, store_path: Path | None = None) -> dict[s
     path = Path(source).expanduser()
     if not path.is_file():
         raise RunError(f"источник не найден: {source}")
-    seconds: dict[str, float] = {}
+    segs: Sequence[Sequence[Any]]
     if path.suffix.lower() == ".json":
         try:
             saved = json.loads(path.read_text(encoding="utf-8"))
             centroids = {k: tuple(map(float, v)) for k, v in saved["speaker_embeddings"].items()}
-            seconds = {k: float(v["seconds"]) for k, v in saved["speakers"].items()}
+            segs = [(float(a), float(b), str(spk)) for a, b, spk in saved["segments"]]
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise RunError(f"некорректный результат scan {path}: {exc}") from exc
     else:
@@ -1461,12 +1461,14 @@ def scan_voices(source: str | Path, *, store_path: Path | None = None) -> dict[s
             if "noSpeechDetected" not in str(exc):
                 raise
             segs, centroids = (), {}
-        for st, en, spk, _ in segs:
-            seconds[spk] = seconds.get(spk, 0.0) + en - st
+    seconds: dict[str, float] = {}
+    for st, en, spk, *_ in segs:
+        seconds[spk] = seconds.get(spk, 0.0) + en - st
     store = load_voice_store(store_path or default_voices_path())
     names = match_speakers(centroids, store)
     return {
         "speakers": {k: {"name": names.get(k), "seconds": round(v, 1)} for k, v in seconds.items()},
+        "segments": [[round(st, 2), round(en, 2), spk] for st, en, spk, *_ in segs],
         "speaker_embeddings": {k: [round(x, 5) for x in v] for k, v in centroids.items()},
         "known_voices": sorted(store),
     }
