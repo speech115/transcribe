@@ -67,6 +67,20 @@ def test_gigaam_and_ane_diarization_overlap(monkeypatch, tmp_path):
     assert asr_s > 0
 
 
+def test_parakeet_and_diarization_overlap(monkeypatch, tmp_path):
+    binary = _engine_script(tmp_path)
+
+    def fake_asr(engine, wav, target):
+        tr._run_cmd([str(engine), "gigaam", str(wav)], "parakeet")
+        return ({"start": 0.0, "end": 1.0, "text": "hello"},), "en"
+
+    monkeypatch.setattr(tr, "_run_asr", fake_asr)
+    _, target, diar, _, _ = _transcribe(
+        tmp_path / "audio.wav", binary=binary, plan=tr.Parakeet(lang="en"), speakers="auto"
+    )
+    assert target.kind == "parakeet" and isinstance(diar, DiarOk) and diar.speakers == 2
+
+
 def test_parallel_diarization_reports_its_own_time(monkeypatch, tmp_path):
     def slow_diarization(*args, **kwargs):
         time.sleep(0.2)

@@ -175,6 +175,64 @@ def test_diarization_failure_keeps_the_transcript(monkeypatch, tmp_path, speaker
     assert isinstance(diar, DiarFailed) and "CoreML boom" in diar.error
 
 
+def _fake_gigaam(monkeypatch, tmp_path, first_pass):
+    """GigaAM stand-in: `first_pass` for the whole file, then one Russian word per retried clip."""
+    wav = tmp_path / "call.wav"
+    with wave.open(str(wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\0\0" * 16000 * 20)
+    retried = []
+
+    def transcribe_file(path, **kwargs):
+        if kwargs["language"] == "ru-en":
+            return [
+                {
+                    "start": start,
+                    "end": end,
+                    "text": text,
+                    "words": [{"start": start, "end": end, "text": w} for w in text.split()],
+                }
+                for start, end, text in first_pass
+            ]
+        with wave.open(path, "rb") as wf:
+            retried.append(wf.getnframes() / wf.getframerate())
+        return [{"text": "Ага.", "words": [{"start": 0.25, "end": 0.5, "text": "Ага."}]}]
+
+    monkeypatch.setattr(tr, "_load_gigaam", lambda: (None, None, None))
+    monkeypatch.setitem(
+        sys.modules, "gigaam_mlx", types.SimpleNamespace(transcribe_file=transcribe_file)
+    )
+    monkeypatch.setitem(sys.modules, "mlx", types.ModuleType("mlx"))
+    monkeypatch.setitem(sys.modules, "mlx.core", types.SimpleNamespace(clear_cache=lambda: None))
+    return wav, retried
+
+
+def test_short_english_insert_in_russian_speech_is_recognized_again(monkeypatch, tmp_path):
+    russian = (
+        "Давай откроем GitHub и посмотрим последние изменения, а потом обсудим сроки и бюджет, "
+        "чтобы завтра спокойно начать работу"
+    )
+    first_pass = [(0.0, 5.0, russian), (6.0, 7.0, "Mm-hmm."), (8.0, 11.0, "Ship it")]
+    wav, retried = _fake_gigaam(monkeypatch, tmp_path, first_pass)
+    words = tr._run_gigaam(wav, "ru")
+    assert " ".join(w["text"] for w in words) == f"{russian} Ага. Ship it"
+    assert retried == [1.0]
+    assert next(w for w in words if w["text"] == "Ага.")["start"] == 6.25
+
+
+def test_english_replies_in_a_bilingual_call_are_kept(monkeypatch, tmp_path):
+    first_pass = [
+        (0.0, 5.0, "Давай посмотрим отчёт вместе"),
+        (6.0, 7.0, "Yeah."),
+        (8.0, 14.0, "I have shared the report with the whole team already"),
+    ]
+    wav, retried = _fake_gigaam(monkeypatch, tmp_path, first_pass)
+    assert "Yeah." in [w["text"] for w in tr._run_gigaam(wav, "ru")]
+    assert retried == []
+
+
 def test_auto_probe_routes_en_to_parakeet_and_ru_to_gigaam_with_ane(monkeypatch, tmp_path):
     wav = tmp_path / "clip.wav"
     wav.write_bytes(b"wav")
@@ -201,7 +259,7 @@ def test_auto_probe_routes_en_to_parakeet_and_ru_to_gigaam_with_ane(monkeypatch,
         wav, binary=Path("engine"), plan=AutoProbe(), speakers="auto"
     )
     assert target_en == Parakeet(lang="en") and lang_en == "en"
-    assert isinstance(diar_res_en, DiarOk) and diar_en == [{"cancel": None, "compute_units": None}]
+    assert isinstance(diar_res_en, DiarOk) and diar_en[0]["compute_units"] == "ane"
 
     diar_ru = []
     monkeypatch.setattr(tr, "_probe_language", lambda p: "ru")

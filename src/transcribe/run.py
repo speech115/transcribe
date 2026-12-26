@@ -60,6 +60,7 @@ DetectedLang: TypeAlias = Literal["ru", "en", "mixed", "auto"]
 
 ASR_ENGINES: tuple[AsrEngineName, ...] = ("auto", "gigaam", "parakeet")
 CHANNELS: tuple[ChannelMode, ...] = ("auto", "mono", "split")
+LATIN_RETRY_MAX_S = 2.0
 DENOISE_FILTER = "highpass=f=75,afftdn,dynaudnorm"
 ARTIFACT_NAMES = (
     "transcript.md",
@@ -536,20 +537,68 @@ def _probe_language(wav: Path) -> DetectedLang:
     return detect_language(" ".join(str(s["text"]).strip() for s in segs))
 
 
+def _is_short_latin(seg: dict[str, Any]) -> bool:
+    text = str(seg["text"])
+    return (
+        seg["end"] - seg["start"] <= LATIN_RETRY_MAX_S
+        and re.search(r"[A-Za-z]", text) is not None
+        and re.search(r"[А-Яа-яЁё]", text) is None
+    )
+
+
+def _retry_as_russian(
+    wav: Path, segs: list[dict[str, Any]], recognize: Callable[[Path, str], list[dict[str, Any]]]
+) -> list[dict[str, Any]]:
+    """The ru-en hint makes the model hear short Russian replies and noise as "Yeah" or "Mm-hmm"."""
+    if detect_language(" ".join(str(s["text"]) for s in segs)) != "ru":
+        return segs
+    out: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="gigaam-retry-") as tmp_dir:
+        clip = Path(tmp_dir) / "clip.wav"
+        with wave.open(str(wav), "rb") as wf:
+            rate = wf.getframerate()
+            for seg in segs:
+                if not _is_short_latin(seg):
+                    out.append(seg)
+                    continue
+                start = float(seg["start"])
+                wf.setpos(round(start * rate))
+                with wave.open(str(clip), "wb") as part:
+                    part.setparams(wf.getparams())
+                    part.writeframes(wf.readframes(round((seg["end"] - start) * rate)))
+                out += [
+                    {
+                        "words": [
+                            {**w, "start": w["start"] + start, "end": w["end"] + start}
+                            for w in s["words"]
+                        ]
+                    }
+                    for s in recognize(clip, "ru")
+                ]
+    return out
+
+
 def _run_gigaam(wav: Path, lang: str) -> tuple[WordTiming, ...]:
     with _gigaam_errors("распознавания"):
         model, tok, vad = _load_gigaam()
         gigaam, mx = importlib.import_module("gigaam_mlx"), importlib.import_module("mlx.core")
-        segs = gigaam.transcribe_file(
-            str(wav),
-            model=model,
-            tokenizer=tok,
-            vad=vad,
-            batch_size=12,
-            word_timestamps=True,
-            language="ru-en" if lang == "ru" else lang,
-            verbose=False,
-        )
+
+        def recognize(path: Path, language: str, vad: Any = False) -> list[dict[str, Any]]:
+            return gigaam.transcribe_file(
+                str(path),
+                model=model,
+                tokenizer=tok,
+                vad=vad,
+                batch_size=12,
+                word_timestamps=True,
+                language=language,
+                verbose=False,
+            )
+
+        if lang == "ru":
+            segs = _retry_as_russian(wav, recognize(wav, "ru-en", vad), recognize)
+        else:
+            segs = recognize(wav, lang, vad)
         mx.clear_cache()
     return _parse_words(
         (
@@ -693,7 +742,12 @@ def _run_asr(
 ) -> tuple[tuple[WordTiming, ...], str | None]:
     if isinstance(target, GigaAm):
         return _run_gigaam(wav, target.lang), None
-    cmd = [str(binary), *["transcribe"], str(wav), *["--word-timestamps", "--model-version", "v3"]]
+    cmd = [
+        str(binary),
+        *["transcribe"],
+        str(wav),
+        *["--word-timestamps", "--model-version", "ultra"],
+    ]
     if target.lang != "auto":
         cmd += ["--language", target.lang]
     data = _run_fluid(cmd, "--output-json")
@@ -748,8 +802,7 @@ def _transcribe(
     voice_store: VoiceStore | None = None,
 ) -> AsrData:
     target = _resolve_target(wav, plan)
-    # MLX runs on Metal GPU; keep FluidAudio offline diarizer off-GPU so both overlap cleanly.
-    parallel = speakers != "off" and target.kind == "gigaam"
+    # GigaAM runs on the Metal GPU, so the diarizer stays on the Neural Engine.
     cancel = Event()
 
     def run_engine() -> dict[str, Any]:
@@ -758,8 +811,8 @@ def _transcribe(
             binary,
             wav,
             speakers,
-            cancel=cancel if parallel else None,
-            compute_units="ane" if parallel else None,
+            cancel=cancel,
+            compute_units="ane",
         )
 
     def diarize() -> DiarOutcome:
@@ -767,7 +820,7 @@ def _transcribe(
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         try:
-            future: Future[DiarOutcome] | None = pool.submit(diarize) if parallel else None
+            future: Future[DiarOutcome] | None = pool.submit(diarize) if speakers != "off" else None
             if on_stage:
                 on_stage("asr")
             t0 = time.perf_counter()
@@ -776,9 +829,9 @@ def _transcribe(
             if not raw_words:
                 raise RunError("ASR вернул пустой результат")
             words = apply_vocab_to_words(raw_words, vocab)
-            if on_stage and speakers != "off" and (future is None or not future.done()):
+            if on_stage and future is not None and not future.done():
                 on_stage("diar")
-            diar = future.result() if future is not None else diarize()
+            diar = future.result() if future is not None else DiarSkipped()
         finally:
             cancel.set()
 
@@ -1295,7 +1348,9 @@ def _build_artifacts(
         "error": diar_err,
     }
     multi, turns = n_spk > 1, merge_words_to_turns(words, segs)
-    asr_lbl = "gigaam-mlx-multilingual_v2" if target.kind == "gigaam" else "fluidaudio-parakeet-v3"
+    asr_lbl = (
+        "gigaam-mlx-multilingual_v2" if target.kind == "gigaam" else "fluidaudio-parakeet-ultra"
+    )
     meta: dict[str, Any] = {
         "source": source.url if isinstance(source, YouTubeUrl) else source.path.name,
         "source_path": None if isinstance(source, YouTubeUrl) else str(source.path),
