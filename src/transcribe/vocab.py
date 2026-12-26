@@ -48,39 +48,6 @@ def load_vocab(path: Path) -> tuple[VocabEntry, ...]:
     return tuple(entries)
 
 
-def write_parakeet_vocab(entries: Sequence[VocabEntry], path: Path) -> Path:
-    terms = list(dict.fromkeys(e.canonical for e in entries if e.canonical))
-    path.write_text("\n".join(terms) + ("\n" if terms else ""), encoding="utf-8")
-    return path
-
-
-def _script_family(text: str) -> str:
-    if text and text.isascii() and any(c.isalpha() for c in text):
-        return "ascii"
-    if text and all("а" <= c <= "я" or c == "ё" for c in text if c.isalpha()):
-        return "cyr"
-    return ""
-
-
-def _edit_distance_one(a: str, b: str) -> bool:
-    if a == b or abs(len(a) - len(b)) > 1:
-        return False
-    if len(a) == len(b):
-        return sum(x != y for x, y in zip(a, b, strict=True)) == 1
-    short, long_ = (a, b) if len(a) < len(b) else (b, a)
-    i = j = diffs = 0
-    while i < len(short) and j < len(long_):
-        if short[i] != long_[j]:
-            if diffs:
-                return False
-            diffs += 1
-            j += 1
-        else:
-            i += 1
-            j += 1
-    return True
-
-
 def _split_token(text: str) -> tuple[str, str, str]:
     m = _TOKEN_RE.match(text)
     if not m:
@@ -93,11 +60,9 @@ def _build_indexes(
 ) -> tuple[
     list[tuple[tuple[str, ...], str]],
     dict[str, str],
-    list[tuple[str, str, str]],
 ]:
     multi: dict[tuple[str, ...], str] = {}
     single: dict[str, str] = {}
-    fuzzy: list[tuple[str, str, str]] = []
     for entry in entries:
         canon = entry.canonical
         for form in (*entry.aliases, canon):
@@ -106,10 +71,8 @@ def _build_indexes(
                 multi.setdefault(toks, canon)
             elif len(toks) == 1:
                 single.setdefault(toks[0], canon)
-        if " " not in canon and len(canon) >= 6 and (fam := _script_family(canon.lower())):
-            fuzzy.append((canon, canon.lower(), fam))
     ordered_multi = sorted(multi.items(), key=lambda x: len(x[0]), reverse=True)
-    return ordered_multi, single, fuzzy
+    return ordered_multi, single
 
 
 def _match_multi(
@@ -126,24 +89,12 @@ def _match_multi(
     return None
 
 
-def _fuzzy_match(core_low: str, fuzzy: Sequence[tuple[str, str, str]]) -> str | None:
-    fam = _script_family(core_low)
-    if len(core_low) < 5 or not fam:
-        return None
-    hits = [
-        canon
-        for canon, cand_low, cand_fam in fuzzy
-        if cand_fam == fam and _edit_distance_one(core_low, cand_low)
-    ]
-    return hits[0] if len(hits) == 1 else None
-
-
 def apply_vocab_to_words(
     words: Sequence[WordTiming], entries: Sequence[VocabEntry]
 ) -> tuple[WordTiming, ...]:
     if not words or not entries:
         return tuple(words)
-    ordered_multi, single, fuzzy = _build_indexes(entries)
+    ordered_multi, single = _build_indexes(entries)
     parsed = [(w, *_split_token(w["text"])) for w in words]
     out: list[WordTiming] = []
     i = 0
@@ -157,8 +108,7 @@ def apply_vocab_to_words(
             )
             i += n
             continue
-        low = core.lower()
-        repl = single.get(low) or (_fuzzy_match(low, fuzzy) if low else None)
+        repl = single.get(core.lower())
         out.append({**w, "text": f"{pre}{repl}{post}"} if repl else w)
         i += 1
     return tuple(out)

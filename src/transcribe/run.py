@@ -30,7 +30,6 @@ from .vocab import (
     apply_vocab_to_words,
     default_vocab_path,
     load_vocab,
-    write_parakeet_vocab,
 )
 from .voices import (
     VoiceStore,
@@ -224,6 +223,9 @@ class DiarFailed:
     status: Literal["failed"] = "failed"
     error: str = ""
     elapsed_s: float = 0.0
+    segments: tuple[SpeakerSegment, ...] = ()
+    speakers: int = 1
+    embeddings: tuple[tuple[str, tuple[float, ...]], ...] = ()
 
 
 DiarOutcome: TypeAlias = DiarSkipped | DiarOk | DiarFailed
@@ -688,19 +690,13 @@ def _run_asr(
     binary: Path,
     wav: Path,
     target: AsrTarget,
-    *,
-    vocab_entries: Sequence[VocabEntry] = (),
 ) -> tuple[tuple[WordTiming, ...], str | None]:
     if isinstance(target, GigaAm):
         return _run_gigaam(wav, target.lang), None
     cmd = [str(binary), *["transcribe"], str(wav), *["--word-timestamps", "--model-version", "v3"]]
     if target.lang != "auto":
         cmd += ["--language", target.lang]
-    with tempfile.TemporaryDirectory(prefix="transcribe-vocab-") as tmp_dir:
-        if vocab_entries:
-            vpath = write_parakeet_vocab(vocab_entries, Path(tmp_dir) / "vocab.txt")
-            cmd += ["--custom-vocab", str(vpath)]
-        data = _run_fluid(cmd, "--output-json")
+    data = _run_fluid(cmd, "--output-json")
     try:
         items = ((w["startTime"], w["endTime"], w["word"]) for w in data["wordTimings"])
     except (KeyError, TypeError) as exc:
@@ -736,11 +732,9 @@ def _diarize(
             segments=segs, speakers=cnt, elapsed_s=time.perf_counter() - t0, embeddings=embs
         )
     except RunError as exc:
-        if speakers == "auto":
-            return DiarFailed(
-                error=" ".join(str(exc).split())[:500], elapsed_s=time.perf_counter() - t0
-            )
-        raise
+        return DiarFailed(
+            error=" ".join(str(exc).split())[:500], elapsed_s=time.perf_counter() - t0
+        )
 
 
 def _transcribe(
@@ -777,11 +771,7 @@ def _transcribe(
             if on_stage:
                 on_stage("asr")
             t0 = time.perf_counter()
-            raw_words, eng_lang = (
-                _run_asr(binary, wav, target, vocab_entries=vocab)
-                if vocab
-                else _run_asr(binary, wav, target)
-            )
+            raw_words, eng_lang = _run_asr(binary, wav, target)
             asr_s = time.perf_counter() - t0
             if not raw_words:
                 raise RunError("ASR вернул пустой результат")
@@ -1111,10 +1101,8 @@ def _prepare_media(
             left, right, title, round(time.perf_counter() - t0, 1), _wav_duration(left)
         )
     if not denoise:
-        wav, title2, prep_s, dur = _prepare_audio(
-            LocalFile(path=src) if isinstance(source, LocalFile) else source, workdir
-        )
-        return PreparedAudio(wav, None, title2, prep_s, dur)
+        wav, _, prep_s, dur = _prepare_audio(LocalFile(path=src), workdir)
+        return PreparedAudio(wav, None, title, prep_s, dur)
     wav = workdir / "audio_16k.wav"
     _ffmpeg_extract(src, wav, ac=1, af=DENOISE_FILTER)
     return PreparedAudio(wav, None, title, round(time.perf_counter() - t0, 1), _wav_duration(wav))
@@ -1163,13 +1151,22 @@ def _rename_right_label(label: str) -> str:
     return label
 
 
+@dataclass(frozen=True, slots=True)
+class _ChannelIdentity:
+    segments: tuple[SpeakerSegment, ...]
+    embeddings: tuple[tuple[str, tuple[float, ...]], ...] = ()
+    elapsed_s: float = 0.0
+    error: str | None = None
+
+
 def _split_left_identity(
     binary: Path,
     left_wav: Path,
     words_l: Sequence[WordTiming],
     speakers: SpeakerSpec,
     voice_store: VoiceStore,
-) -> tuple[tuple[SpeakerSegment, ...], tuple[tuple[str, tuple[float, ...]], ...], float]:
+) -> _ChannelIdentity:
+    error = None
     if speakers != "off" and voice_store and FLUID.is_file() and words_l:
         out = _diarize(
             "auto",
@@ -1181,8 +1178,10 @@ def _split_left_identity(
             if matched is not None:
                 segs = tuple((st, en, matched, q) for st, en, _, q in out.segments)
                 embs = tuple((matched if k == "S1" else k, v) for k, v in out.embeddings)
-                return segs, embs, out.elapsed_s
-    return _words_to_channel_segs(words_l, "CH1"), (), 0.0
+                return _ChannelIdentity(segs, embs, out.elapsed_s)
+        if isinstance(out, DiarFailed):
+            error = out.error
+    return _ChannelIdentity(_words_to_channel_segs(words_l, "CH1"), error=error)
 
 
 def _split_right_identity(
@@ -1191,7 +1190,8 @@ def _split_right_identity(
     words_r: Sequence[WordTiming],
     speakers: SpeakerSpec,
     voice_store: VoiceStore,
-) -> tuple[tuple[SpeakerSegment, ...], tuple[tuple[str, tuple[float, ...]], ...], float]:
+) -> _ChannelIdentity:
+    error = None
     if speakers != "off" and words_r:
         r_spk: Literal["auto"] | int | SpeakerRange = (
             max(speakers - 1, 1) if isinstance(speakers, int) else "auto"
@@ -1204,8 +1204,10 @@ def _split_right_identity(
         if isinstance(out, DiarOk) and out.segments:
             segs = tuple((st, en, _rename_right_label(sp), q) for st, en, sp, q in out.segments)
             embs = tuple((_rename_right_label(k), v) for k, v in out.embeddings)
-            return segs, embs, out.elapsed_s
-    return _words_to_channel_segs(words_r, "CH2"), (), 0.0
+            return _ChannelIdentity(segs, embs, out.elapsed_s)
+        if isinstance(out, DiarFailed):
+            error = out.error
+    return _ChannelIdentity(_words_to_channel_segs(words_r, "CH2"), error=error)
 
 
 def _tag_channel_words(
@@ -1236,8 +1238,8 @@ def _transcribe_split(
         on_stage("asr")
     t0 = time.perf_counter()
     t_l, t_r = _resolve_target(left_wav, plan), _resolve_target(right_wav, plan)
-    raw_l, eng_l = _run_asr(binary, left_wav, t_l, vocab_entries=vocab)
-    raw_r, eng_r = _run_asr(binary, right_wav, t_r, vocab_entries=vocab)
+    raw_l, eng_l = _run_asr(binary, left_wav, t_l)
+    raw_r, eng_r = _run_asr(binary, right_wav, t_r)
     asr_s = time.perf_counter() - t0
     words_l = apply_vocab_to_words(raw_l, vocab)
     words_r = apply_vocab_to_words(raw_r, vocab)
@@ -1246,24 +1248,21 @@ def _transcribe_split(
     if on_stage and speakers != "off":
         on_stage("diar")
     store = voice_store or {}
-    segs_l, embs_l, d_l = _split_left_identity(binary, left_wav, words_l, speakers, store)
-    segs_r, embs_r, d_r = _split_right_identity(binary, right_wav, words_r, speakers, store)
-    tagged_l = _tag_channel_words(words_l, segs_l, "CH1")
-    tagged_r = _tag_channel_words(words_r, segs_r, "CH2")
+    left = _split_left_identity(binary, left_wav, words_l, speakers, store)
+    right = _split_right_identity(binary, right_wav, words_r, speakers, store)
+    tagged_l = _tag_channel_words(words_l, left.segments, "CH1")
+    tagged_r = _tag_channel_words(words_r, right.segments, "CH2")
     words = tuple(sorted((*tagged_l, *tagged_r), key=lambda w: w["start"]))
-    all_segs = tuple(sorted((*segs_l, *segs_r), key=lambda s: s[0]))
-    if speakers == "off":
-        diar: DiarOutcome = DiarOk(
-            segments=all_segs, speakers=len({s[2] for s in all_segs}), elapsed_s=0.0
-        )
-    else:
-        embs = tuple(sorted({**dict(embs_l), **dict(embs_r)}.items()))
-        diar = DiarOk(
-            segments=all_segs,
-            speakers=len({s[2] for s in all_segs}),
-            elapsed_s=d_l + d_r,
-            embeddings=embs,
-        )
+    segs = tuple(sorted((*left.segments, *right.segments), key=lambda s: s[0]))
+    n_spk = len({s[2] for s in segs})
+    elapsed = left.elapsed_s + right.elapsed_s
+    embs = tuple(sorted({**dict(left.embeddings), **dict(right.embeddings)}.items()))
+    errors = "; ".join(e for e in (left.error, right.error) if e)
+    diar: DiarOutcome = (
+        DiarFailed(error=errors, elapsed_s=elapsed, segments=segs, speakers=n_spk, embeddings=embs)
+        if errors
+        else DiarOk(segments=segs, speakers=n_spk, elapsed_s=elapsed, embeddings=embs)
+    )
     primary = t_l if len(words_l) >= len(words_r) else t_r
     eng_hint = eng_l if len(words_l) >= len(words_r) else eng_r
     fallback = (
@@ -1286,13 +1285,13 @@ def _build_artifacts(
 ) -> tuple[dict[str, str], int, str | None]:
     words, target, diar, lang_out, asr_s = asr
     fmts = normalize_formats(opts.formats)
-    n_spk = max(diar.speakers, 1) if isinstance(diar, DiarOk) else 1
-    segs = diar.segments if isinstance(diar, DiarOk) else ()
+    n_spk = 1 if isinstance(diar, DiarSkipped) else max(diar.speakers, 1)
+    segs = () if isinstance(diar, DiarSkipped) else diar.segments
     diar_err = diar.error if isinstance(diar, DiarFailed) else None
     diar_info: dict[str, Any] = {
         "requested": opts.speakers != "off",
         "status": diar.status,
-        "fallback": "single-speaker" if isinstance(diar, DiarFailed) else None,
+        "fallback": None if diar_err is None else "channels" if segs else "single-speaker",
         "error": diar_err,
     }
     multi, turns = n_spk > 1, merge_words_to_turns(words, segs)
@@ -1350,7 +1349,7 @@ def _build_artifacts(
         "turns": len(turns),
         "diarization": diar_info,
     }
-    if isinstance(diar, DiarOk) and diar.embeddings:
+    if not isinstance(diar, DiarSkipped) and diar.embeddings:
         manifest_data["speaker_embeddings"] = {
             spk: [round(v, 5) for v in vec] for spk, vec in diar.embeddings
         }

@@ -50,8 +50,8 @@ HuggingFace loading can fail inside a restricted sandbox otherwise:
 ## Results
 
 Read `manifest.json` before reporting metrics. If `diarization.status` is
-`failed`, tell the user the transcript has no speaker labels and include
-`diarization.error`. Read `transcript.md` only for follow-up work with the text.
+`failed`, include `diarization.error` and tell the user the transcript has no speaker
+labels, or only per-channel ones (`CH1`, `CH2`) when `diarization.fallback` is `channels`. Read `transcript.md` only for follow-up work with the text.
 
 ## Privacy and engines
 

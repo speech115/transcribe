@@ -155,7 +155,8 @@ def test_run_fluid_validates_json_and_removes_tempfile(monkeypatch, tmp_path):
     assert outputs and not outputs[0].exists()
 
 
-def test_transcribe_parakeet_diar_fallback_and_fatal(monkeypatch, tmp_path):
+@pytest.mark.parametrize("speakers", ["auto", 2, SpeakerRange(2, 4)])
+def test_diarization_failure_keeps_the_transcript(monkeypatch, tmp_path, speakers):
     wav = tmp_path / "in.wav"
 
     def fake_run_asr(binary, path, target):
@@ -168,13 +169,10 @@ def test_transcribe_parakeet_diar_fallback_and_fatal(monkeypatch, tmp_path):
     monkeypatch.setattr(tr, "run_diarization", fake_diar)
 
     words, target, diar, lang, _ = _transcribe(
-        wav, binary=Path("engine"), plan=Parakeet(), speakers="auto"
+        wav, binary=Path("engine"), plan=Parakeet(), speakers=speakers
     )
     assert words and target.kind == "parakeet" and lang == "en"
     assert isinstance(diar, DiarFailed) and "CoreML boom" in diar.error
-
-    with pytest.raises(RunError, match="CoreML boom"):
-        _transcribe(wav, binary=Path("engine"), plan=Parakeet(), speakers=2)
 
 
 def test_auto_probe_routes_en_to_parakeet_and_ru_to_gigaam_with_ane(monkeypatch, tmp_path):
@@ -251,6 +249,29 @@ def test_naming_format_and_youtube(monkeypatch, tmp_path):
     assert "--no-playlist" in cmds[0]
     with pytest.raises(RunError, match="плейлисты"):
         tr.parse_source("https://www.youtube.com/playlist?list=PL1")
+
+
+def test_youtube_audio_is_downloaded_once(monkeypatch, tmp_path):
+    downloads = []
+
+    def fake_run_cmd(cmd, label, cancel=None):
+        if cmd[0] == "yt-dlp":
+            downloads.append(cmd)
+            (tmp_path / "yt_audio.webm").write_bytes(b"audio")
+            return "A real title\n"
+        with wave.open(cmd[-1], "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\0\0" * 16000)
+        return ""
+
+    monkeypatch.setattr("transcribe.run.shutil.which", lambda tool: "/usr/bin/" + tool)
+    monkeypatch.setattr(tr, "_run_cmd", fake_run_cmd)
+    source = tr.YouTubeUrl(url="https://youtu.be/id")
+    media = tr._prepare_media(source, tmp_path, channels="auto", denoise=False)
+    assert len(downloads) == 1
+    assert media.title == "A real title" and media.duration == 1.0
 
 
 @pytest.mark.parametrize("plan", [AutoProbe(), GigaAm(lang="ru")])
@@ -589,17 +610,14 @@ def test_vocab_and_voiceprint_integration(monkeypatch, tmp_path):
 
     upsert_voice(voices_path, "Серёжа", [1.0, 0.0, 0.0, 0.0])
 
-    seen_cmds = []
-
     def fake_fluid(cmd, flag, cancel=None):
-        seen_cmds.append(list(cmd))
         if cmd[1] == "transcribe":
             return {
                 "language": "en",
                 "wordTimings": [
                     {"startTime": 0.0, "endTime": 0.2, "word": "джи"},
                     {"startTime": 0.2, "endTime": 0.4, "word": "брейн"},
-                    {"startTime": 0.5, "endTime": 0.9, "word": "FluidAudi."},
+                    {"startTime": 0.5, "endTime": 0.9, "word": "fluidaudio."},
                 ],
             }
         return {
@@ -620,8 +638,6 @@ def test_vocab_and_voiceprint_integration(monkeypatch, tmp_path):
         out=tmp_path / "out",
         opts=RunOptions(asr_engine="parakeet", lang="en", vocab=vocab_path),
     )
-    trans_cmds = [c for c in seen_cmds if c[1] == "transcribe"]
-    assert "--custom-vocab" in trans_cmds[0]
     manifest = json.loads(res.manifest.read_text(encoding="utf-8"))
     assert manifest["vocab_terms"] == 2
     assert "Серёжа" in manifest["speaker_embeddings"]
@@ -637,8 +653,8 @@ def test_vocab_and_voiceprint_integration(monkeypatch, tmp_path):
         out=tmp_path / "out_nv",
         opts=RunOptions(asr_engine="parakeet", lang="en", no_vocab=True, voices=False),
     )
-    trans_cmds2 = [c for c in seen_cmds if c[1] == "transcribe"]
-    assert "--custom-vocab" not in trans_cmds2[1]
+    raw = json.loads(res_no_voice.transcript_json.read_text(encoding="utf-8"))
+    assert [w["text"] for w in raw["words"]] == ["джи", "брейн", "fluidaudio."]
     manifest_nv = json.loads(res_no_voice.manifest.read_text(encoding="utf-8"))
     assert "S1" in manifest_nv["speaker_embeddings"]
     assert "vocab_terms" not in manifest_nv
@@ -731,7 +747,7 @@ def test_channels_split_and_denoise(monkeypatch, tmp_path):
     monkeypatch.setattr(
         tr,
         "_run_asr",
-        lambda binary, wav, target, vocab_entries=(): (
+        lambda binary, wav, target: (
             (
                 (
                     {"start": 0.0, "end": 0.8, "text": "Левый"},
@@ -756,6 +772,17 @@ def test_channels_split_and_denoise(monkeypatch, tmp_path):
     assert "**[00:01 · CH2 (+CH1)]** Правый перебил." in md
     assert tx["turns"][0]["overlap"] == ["CH2"]
     assert tx["turns"][1]["overlap"] == ["CH1"]
+    assert man["diarization"]["status"] == "success"
+
+    def broken_diar(*args, **kwargs):
+        raise RunError("CoreML boom")
+
+    monkeypatch.setattr(tr, "run_diarization", broken_diar)
+    res_failed = run(src, out=tmp_path / "failed", opts=RunOptions(speakers="auto"))
+    diar = json.loads(res_failed.manifest.read_text(encoding="utf-8"))["diarization"]
+    assert diar["status"] == "failed" and diar["fallback"] == "channels"
+    assert "CoreML boom" in diar["error"] and res_failed.diar_error == diar["error"]
+    assert "· CH2 (+CH1)]** Правый перебил." in res_failed.transcript_md.read_text(encoding="utf-8")
 
 
 def _finished_transcript(out_dir: Path) -> None:
