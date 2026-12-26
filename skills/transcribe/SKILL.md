@@ -34,7 +34,8 @@ Enroll/manage speaker voiceprints (`~/.config/transcribe/voices.json`) with
 `transcribe voice add|list|scan|remove` (`scan` prints who speaks in a recording as JSON). `transcribe voice add NAME <transcript-dir> --speaker S1`
 also replaces `S1` with the name in that finished transcript, and later calls get the
 name automatically. Enroll a voice only when the user confirms who it is.
-Domain aliases live in `~/.config/transcribe/vocab.txt`.
+Domain aliases live in `~/.config/transcribe/vocab.txt`; an alias ending in `?` (`Codex = кодекс?`)
+is applied only when AI words occur within 30 words.
 Run long jobs in the background; with multiple sources, exit 1 means at least one
 failed — report which ones.
 

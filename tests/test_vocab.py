@@ -44,3 +44,24 @@ def test_ordinary_words_close_to_a_term_are_kept(tmp_path: Path):
     words = [{"start": float(i), "end": i + 0.5, "text": t} for i, t in enumerate(text.split())]
     res = apply_vocab_to_words(words, load_vocab(vocab_file))
     assert " ".join(w["text"] for w in res) == text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Уголовный кодекс и опус Баха", "Уголовный кодекс и опус Баха"),
+        ("Агентство читает трудовой кодекс", "Агентство читает трудовой кодекс"),
+        ("Запусти агента в «кодексе», пожалуйста", "Запусти агента в «Codex», пожалуйста"),
+        ("Клод или кодекс?", "Claude или Codex?"),
+        ("Кодекс " + "слово " * 29 + "модель", "Codex " + "слово " * 29 + "модель"),
+        ("Кодекс " + "слово " * 30 + "модель", "Кодекс " + "слово " * 30 + "модель"),
+    ],
+)
+def test_question_mark_alias_needs_ai_context(tmp_path: Path, text: str, expected: str):
+    vocab_file = tmp_path / "vocab.txt"
+    vocab_file.write_text(
+        "Codex = Codecs, кодекс?, кодексе?\nOpus = опус?\nClaude = клод\n", encoding="utf-8"
+    )
+    words = [{"start": float(i), "end": i + 0.5, "text": t} for i, t in enumerate(text.split())]
+    res = apply_vocab_to_words(words, load_vocab(vocab_file))
+    assert " ".join(w["text"] for w in res) == expected
