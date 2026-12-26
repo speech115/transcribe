@@ -1,13 +1,16 @@
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
+import transcribe.run as tr
 from transcribe import RunError
 from transcribe.voices import (
     cosine_similarity,
     extract_speaker_embeddings,
     load_voice_store,
     match_speakers,
+    merge_same_voice,
     normalize_vec,
     remove_voice,
     upsert_voice,
@@ -76,3 +79,37 @@ def test_voice_store_upsert_corrupt_and_remove(tmp_path: Path):
     bad.write_text("{not json", encoding="utf-8")
     with pytest.raises(RunError, match="некорректный файл голосов"):
         load_voice_store(bad)
+
+
+def _diar(*segs: tuple[str | int, list[float]]) -> dict[str, object]:
+    return {
+        "segments": [
+            {"startTimeSeconds": i, "endTimeSeconds": i + 1, "speakerId": spk, "embedding": vec}
+            for i, (spk, vec) in enumerate(segs)
+        ]
+    }
+
+
+def test_merge_same_voice_joins_only_near_identical_speakers():
+    data = _diar(("a", [1.0, 0.0]), ("b", [0.0, 1.0]), ("c", [0.75, 0.66]), ("a", [1.0, 0.0]))
+    assert [s["speakerId"] for s in merge_same_voice(data)["segments"]] == ["a", "b", "a", "a"]
+
+    different = _diar((1, [1.0, 0.0]), (2, [0.66, 0.75]))
+    assert merge_same_voice(different) == different
+
+
+@pytest.mark.parametrize("data", [{}, {"segments": None}, {"segments": [None, {"speakerId": 1}]}])
+def test_merge_same_voice_leaves_incomplete_data_alone(data: dict[str, object]):
+    assert merge_same_voice(data) == data
+
+
+def test_run_diarization_merges_voices_only_for_auto_count(monkeypatch: pytest.MonkeyPatch):
+    data = _diar(("a", [1.0, 0.0]), ("b", [0.9, 0.1]))
+    monkeypatch.setattr(tr, "_run_fluid", lambda *a, **k: data)
+
+    def speakers(spec: Literal["auto"] | int) -> set[str]:
+        res = tr.run_diarization(Path("fluid"), Path("a.wav"), spec)
+        return {s["speakerId"] for s in res["segments"]}
+
+    assert speakers("auto") == {"a"}
+    assert speakers(2) == {"a", "b"}

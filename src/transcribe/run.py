@@ -38,6 +38,7 @@ from .voices import (
     extract_speaker_embeddings,
     load_voice_store,
     match_speakers,
+    merge_same_voice,
     upsert_voice,
 )
 
@@ -700,7 +701,8 @@ def run_diarization(
             cmd += ["--max-speakers", str(speakers.max_speakers)]
     elif isinstance(speakers, int):
         cmd += ["--num-speakers", str(speakers)]
-    return _run_fluid(cmd, "--output", cancel=cancel)
+    data = _run_fluid(cmd, "--output", cancel=cancel)
+    return merge_same_voice(data) if speakers == "auto" else data
 
 
 def _parse_words(items: Iterable[tuple[Any, Any, Any]], label: str) -> tuple[WordTiming, ...]:

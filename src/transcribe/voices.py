@@ -6,12 +6,17 @@ import os
 import tempfile
 from collections.abc import Sequence
 from datetime import datetime, timezone
+from itertools import combinations
 from pathlib import Path
 from typing import Any, cast
 
 from . import RunError
 
 VoiceStore = dict[str, tuple[tuple[float, ...], int]]
+
+# The closest pair of different people among 18 enrolled voices scores 0.61, and one person
+# whose sound changed mid-call scored 0.73 against themselves.
+SAME_VOICE_MIN = 0.70
 
 
 def default_voices_path() -> Path:
@@ -84,6 +89,32 @@ def extract_speaker_embeddings(
         for lbl, acc in sums.items()
         if (norm := normalize_vec([v / weights[lbl] for v in acc]))
     }
+
+
+def merge_same_voice(data: dict[str, Any]) -> dict[str, Any]:
+    """Join speakers whose voices are too alike to be two people.
+
+    The engine splits one person in two when their sound changes mid-call, for example
+    after they move away from the microphone.
+    """
+    while True:
+        raw_segs = data.get("segments")
+        if not isinstance(raw_segs, list):
+            return data
+        segs = [
+            cast(dict[str, Any], s) for s in cast(list[object], raw_segs) if isinstance(s, dict)
+        ]
+        voices = extract_speaker_embeddings(
+            data, {s["speakerId"]: str(s["speakerId"]) for s in segs if "speakerId" in s}
+        )
+        score, keep, drop = max(
+            ((cosine_similarity(voices[a], voices[b]), a, b) for a, b in combinations(voices, 2)),
+            default=(0.0, "", ""),
+        )
+        if score < SAME_VOICE_MIN:
+            return data
+        joined = [{**s, "speakerId": keep} if str(s.get("speakerId")) == drop else s for s in segs]
+        data = {**data, "segments": joined}
 
 
 def _parse_voice_entry(item: object) -> tuple[tuple[float, ...], int]:
