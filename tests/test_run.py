@@ -47,7 +47,8 @@ from transcribe.run import (
 def test_resolve_asr_plan_and_language_detection():
     assert resolve_asr_plan("auto", "auto") == AutoProbe()
     assert resolve_asr_plan("auto", "ru") == GigaAm(lang="ru")
-    assert resolve_asr_plan("auto", "en") == Parakeet(lang="en")
+    assert resolve_asr_plan("auto", "en") == tr.CohereNano()
+    assert resolve_asr_plan("parakeet", "en") == Parakeet(lang="en")
     assert resolve_asr_plan("gigaam", "en") == GigaAm(lang="en")
     assert resolve_asr_plan("parakeet", "ru") == Parakeet(lang="ru")
     with pytest.raises(RunError, match="неподдерживаемый"):
@@ -129,6 +130,37 @@ def test_hf_snapshot_prefers_local_cache(monkeypatch):
     assert _hf_snapshot("hit/repo") == "/cache/hit/repo"
     assert _hf_snapshot("miss/repo") == "/cache/miss/repo"
     assert calls == [("hit/repo", True), ("miss/repo", True), ("miss/repo", False)]
+
+
+def test_cohere_model_is_downloaded_again_after_an_interrupted_download(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_snapshot(repo_id, *, local_files_only=False, **kwargs):
+        calls.append(local_files_only)
+        if not local_files_only:
+            for name in tr.COHERE_FILES:
+                file = tmp_path / "q8" / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(b"x")
+        return str(tmp_path)
+
+    monkeypatch.setitem(
+        sys.modules, "huggingface_hub", types.SimpleNamespace(snapshot_download=fake_snapshot)
+    )
+    (tmp_path / "q8").mkdir()
+    (tmp_path / "q8/vocab.json").write_text("{}")
+    assert tr._cohere_model_dir() == tmp_path / "q8" and calls == [True, False]
+    assert tr._cohere_model_dir() == tmp_path / "q8" and calls == [True, False, True]
+
+
+def test_cohere_output_is_parsed_into_timed_words(monkeypatch, tmp_path):
+    out = "Hello, world [1].\n[    0.24 -     0.80] Hello,\n[    0.80 -     1.10] world\n"
+    monkeypatch.setattr(tr, "_cohere_model_dir", lambda: tmp_path)
+    monkeypatch.setattr(tr, "_run_cmd", lambda cmd, label: out)
+    assert tr._run_cohere(Path("engine"), Path("a.wav")) == (
+        {"start": 0.24, "end": 0.8, "text": "Hello,"},
+        {"start": 0.8, "end": 1.1, "text": "world"},
+    )
 
 
 def test_run_fluid_validates_json_and_removes_tempfile(monkeypatch, tmp_path):
@@ -233,19 +265,14 @@ def test_english_replies_in_a_bilingual_call_are_kept(monkeypatch, tmp_path):
     assert retried == []
 
 
-def test_auto_probe_routes_en_to_parakeet_and_ru_to_gigaam_with_ane(monkeypatch, tmp_path):
+def test_auto_probe_routes_en_to_cohere_and_ru_to_gigaam_with_ane(monkeypatch, tmp_path):
     wav = tmp_path / "clip.wav"
     wav.write_bytes(b"wav")
 
     diar_en = []
     monkeypatch.setattr(tr, "_probe_language", lambda p: "en")
     monkeypatch.setattr(
-        tr,
-        "_run_fluid",
-        lambda cmd, flag, **kw: {
-            "wordTimings": [{"startTime": 0, "endTime": 1, "word": "hello"}],
-            "language": "en",
-        },
+        tr, "_run_cohere", lambda binary, wav: ({"start": 0.0, "end": 1.0, "text": "hello"},)
     )
     monkeypatch.setattr(
         tr,
@@ -258,7 +285,7 @@ def test_auto_probe_routes_en_to_parakeet_and_ru_to_gigaam_with_ane(monkeypatch,
     _, target_en, diar_res_en, lang_en, _ = _transcribe(
         wav, binary=Path("engine"), plan=AutoProbe(), speakers="auto"
     )
-    assert target_en == Parakeet(lang="en") and lang_en == "en"
+    assert target_en == tr.CohereNano() and lang_en == "en"
     assert isinstance(diar_res_en, DiarOk) and diar_en[0]["compute_units"] == "ane"
 
     diar_ru = []

@@ -1,6 +1,6 @@
 ---
 name: transcribe
-description: "Transcribe local audio/video files and YouTube URLs offline with GigaAM MLX (RU/multilingual) and FluidAudio/Parakeet (EN + offline VBx diarization), with SRT/VTT subtitles. Use for requests to transcribe, расшифровать, сделать транскрибацию или субтитры, or find out who said what in a call, interview, podcast, lecture or video. Not for media that already has a finished transcript (process that transcript instead) or for Even Conversate recordings (use conversate-sync)."
+description: "Transcribe local audio/video files and YouTube URLs offline with GigaAM MLX (RU/multilingual) and FluidAudio (Cohere Transcribe 2 Nano for EN, Parakeet for other languages + offline VBx diarization), with SRT/VTT subtitles. Use for requests to transcribe, расшифровать, сделать транскрибацию или субтитры, or find out who said what in a call, interview, podcast, lecture or video. Not for media that already has a finished transcript (process that transcript instead) or for Even Conversate recordings (use conversate-sync)."
 ---
 
 # Transcribe
