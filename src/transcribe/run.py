@@ -14,10 +14,9 @@ import wave
 from array import array
 from collections.abc import Callable, Generator, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import partial
 from itertools import groupby
 from pathlib import Path
 from threading import Event
@@ -63,16 +62,6 @@ DetectedLang: TypeAlias = Literal["ru", "en", "mixed", "auto"]
 ASR_ENGINES: tuple[AsrEngineName, ...] = ("auto", "gigaam", "parakeet")
 CHANNELS: tuple[ChannelMode, ...] = ("auto", "mono", "split")
 LATIN_RETRY_MAX_S = 2.0
-COHERE_REPO = "FluidInference/cohere-transcribe-2.0-nano-coreml"
-COHERE_REVISION = "e7abe35295a4d6e7cea3d8c81655f7223f10b31f"
-COHERE_FILES = (
-    "vocab.json",
-    "alignment_tokenizer.json",
-    "cohere_encoder_v3.mlmodelc/weights/weight.bin",
-    "cohere_cross_kv.mlmodelc/weights/weight.bin",
-    "cohere_decoder_cache_external_v5_int8.mlmodelc/weights/weight.bin",
-    "cohere_alignment_head.mlmodelc/weights/weight.bin",
-)
 DENOISE_FILTER = "highpass=f=75,afftdn,dynaudnorm"
 ARTIFACT_NAMES = (
     "transcript.md",
@@ -213,13 +202,7 @@ class Parakeet:
     lang: str = "auto"
 
 
-@dataclass(frozen=True, slots=True)
-class CohereNano:
-    kind: Literal["cohere"] = "cohere"
-    lang: Literal["en"] = "en"
-
-
-AsrTarget: TypeAlias = GigaAm | Parakeet | CohereNano
+AsrTarget: TypeAlias = GigaAm | Parakeet
 AsrPlan: TypeAlias = AutoProbe | AsrTarget
 
 
@@ -345,8 +328,6 @@ def resolve_asr_plan(asr_engine: str, lang: str = "auto") -> AsrPlan:
         raise RunError(f"неподдерживаемый движок ASR: {asr_engine}")
     if code == "auto":
         return AutoProbe()
-    if code == "en":
-        return CohereNano()
     return GigaAm("gigaam", code) if code in GIGAAM_LANGS else Parakeet("parakeet", code)
 
 
@@ -427,25 +408,6 @@ def _hf_snapshot(repo_id: str) -> str:
         return str(hub.snapshot_download(repo_id, local_files_only=True))
     except Exception:
         return str(hub.snapshot_download(repo_id))
-
-
-def _cohere_model_dir() -> Path:
-    hub = importlib.import_module("huggingface_hub")
-    fetch = partial(
-        hub.snapshot_download,
-        COHERE_REPO,
-        revision=COHERE_REVISION,
-        allow_patterns=[f"q8/{name.split('/')[0]}*" for name in COHERE_FILES],
-    )
-    with suppress(Exception):
-        path = Path(fetch(local_files_only=True)) / "q8"
-        # An interrupted download still leaves a snapshot folder behind.
-        if all((path / name).is_file() for name in COHERE_FILES):
-            return path
-    try:
-        return Path(fetch()) / "q8"
-    except Exception as exc:
-        raise RunError(f"не удалось скачать модель Cohere Nano: {exc}") from exc
 
 
 @contextmanager
@@ -760,31 +722,11 @@ def _resolve_target(wav: Path, plan: AsrPlan) -> AsrTarget:
         case AutoProbe():
             with _gigaam_errors("определения языка"):
                 det = _probe_language(wav)
-            return (
-                CohereNano()
-                if det == "en"
-                else GigaAm("gigaam", "ru" if det in ("ru", "mixed") else "auto")
-            )
-        case GigaAm() | Parakeet() | CohereNano():
+            return GigaAm("gigaam", "ru" if det in ("ru", "mixed") else det)
+        case GigaAm() | Parakeet():
             return plan
         case _ as unreachable:
             raise assert_never(unreachable)
-
-
-def _run_cohere(binary: Path, wav: Path) -> tuple[WordTiming, ...]:
-    # Overlapping windows, the engine's default, lose text when a phrase repeats near a seam.
-    # The decoder runs faster on the CPU and leaves the Neural Engine to the diarizer.
-    out = _run_cmd(
-        [
-            *[str(binary), "cohere-transcribe", str(wav)],
-            *["--model", "2.0-nano", "--model-dir", str(_cohere_model_dir()), "--language", "en"],
-            *["--timestamps", "--chunking", "pause:24"],
-            *["--decoder-compute-units", "cpu-only", "--concurrency", "8"],
-        ],
-        "FluidAudio",
-    )
-    found = re.findall(r"^\[ *([\d.]+) - +([\d.]+)\] (.+)$", out, re.MULTILINE)
-    return _parse_words(found, "words cohere-nano")
 
 
 def _run_asr(
@@ -794,8 +736,6 @@ def _run_asr(
 ) -> tuple[tuple[WordTiming, ...], str | None]:
     if isinstance(target, GigaAm):
         return _run_gigaam(wav, target.lang), None
-    if isinstance(target, CohereNano):
-        return _run_cohere(binary, wav), target.lang
     cmd = [
         str(binary),
         *["transcribe"],
@@ -1405,7 +1345,6 @@ def _build_artifacts(
     asr_lbl = {
         "gigaam": "gigaam-mlx-multilingual_v2",
         "parakeet": "fluidaudio-parakeet-ultra",
-        "cohere": "fluidaudio-cohere-transcribe-2-nano",
     }[target.kind]
     meta: dict[str, Any] = {
         "source": source.url if isinstance(source, YouTubeUrl) else source.path.name,
