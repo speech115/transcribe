@@ -202,6 +202,7 @@ def _fake_gigaam(monkeypatch, tmp_path, first_pass):
         return [{"text": "Ага.", "words": [{"start": 0.25, "end": 0.5, "text": "Ага."}]}]
 
     monkeypatch.setattr(tr, "_load_gigaam", lambda: (None, None, None))
+    monkeypatch.setattr(tr, "_ru_language_hint", lambda model, mx: "ru-en")
     monkeypatch.setitem(
         sys.modules, "gigaam_mlx", types.SimpleNamespace(transcribe_file=transcribe_file)
     )
@@ -235,29 +236,66 @@ def test_english_replies_in_a_bilingual_call_are_kept(monkeypatch, tmp_path):
 
 
 def test_ru_language_hint_skips_double_mix_for_preblended_weights():
-    class FakeArray:
-        def __init__(self, vals):
-            self.vals = vals
-            self.shape = (len(vals), len(vals[0]))
+    mx = pytest.importorskip("mlx.core")
 
-        def __getitem__(self, idx):
-            return self.vals[idx]
+    def hint(rows):
+        embedding = types.SimpleNamespace(weight=mx.array(rows))
+        return tr._ru_language_hint(types.SimpleNamespace(language_embedding=embedding), mx)
 
-    class FakeMx:
-        @staticmethod
-        def allclose(a, b, atol=1e-4):
-            ok = all(abs(x - y) <= atol for x, y in zip(a, b, strict=True))
-            return types.SimpleNamespace(item=lambda: ok)
+    assert hint([[0.5, 0.5], [0.5, 0.5], [0.0, 1.0]]) == "ru"
+    assert hint([[0.0, 1.0], [1.0, 0.0], [0.0, 1.0]]) == "ru-en"
 
-    blended = types.SimpleNamespace(
-        language_embedding=types.SimpleNamespace(weight=FakeArray([[0.5, 0.5], [0.5, 0.5]]))
-    )
-    stock = types.SimpleNamespace(
-        language_embedding=types.SimpleNamespace(weight=FakeArray([[0.0, 1.0], [1.0, 0.0]]))
-    )
-    assert tr._ru_language_hint(blended, FakeMx) == "ru"
-    assert tr._ru_language_hint(stock, FakeMx) == "ru-en"
-    assert tr._ru_language_hint(None, FakeMx) == "ru-en"
+
+def test_conv1_sees_silence_instead_of_the_upstream_zero_pad():
+    mx, nn = pytest.importorskip("mlx.core"), pytest.importorskip("mlx.nn")
+    conv = nn.Conv2d(1, 4, kernel_size=3)
+    mel = mx.random.normal((2, 5, 6, 1))
+    pad = [(0, 0), (2, 0), (1, 1), (0, 0)]
+    expected = conv(mx.pad(mel, pad, constant_values=tr.LOG_MEL_FLOOR))
+    for _ in range(2):  # patching twice must not stack
+        tr._pad_conv1_with_silence(conv, mx, nn)
+        assert mx.array_equal(conv(mx.pad(mel, pad)), expected)
+    assert type(conv).__mro__[1] is nn.Conv2d
+
+
+def test_missing_model_files_are_restored_without_touching_the_others(monkeypatch, tmp_path):
+    src, target = tmp_path / "hub", tmp_path / "cache" / "multilingual_v2"
+    src.mkdir()
+    for name in ("tokenizer.model", "config.json"):
+        (src / name).write_text("stock")
+    built = []
+
+    def fake_build(src, dest, mx, nn):
+        built.append(dest.name)
+        dest.write_text("stock")
+
+    monkeypatch.setattr(tr, "_hf_snapshot", lambda repo_id: str(src))
+    monkeypatch.setattr(tr, "_build_gigaam_weights", fake_build)
+    mx = types.SimpleNamespace(clear_cache=lambda: None)
+
+    def files():
+        return {f.name: f.read_text() for f in target.iterdir()}
+
+    tr._ensure_gigaam_files(target, mx, None)
+    assert files() == dict.fromkeys(tr.GIGAAM_FILES, "stock")
+    assert built == [tr.GIGAAM_INT8_WEIGHTS]
+
+    # Only the tokenizer is gone: fine-tuned weights stay and nothing is rebuilt.
+    (target / tr.GIGAAM_INT8_WEIGHTS).write_text("personal")
+    (target / "tokenizer.model").unlink()
+    tr._ensure_gigaam_files(target, mx, None)
+    assert files()[tr.GIGAAM_INT8_WEIGHTS] == "personal" and len(built) == 1
+    assert files()["tokenizer.model"] == "stock"
+
+    # The weights are gone or cut short: the neighbours survive the rebuild.
+    (target / "weights_int8.safetensors").write_text("old personal")
+    (target / tr.GIGAAM_INT8_WEIGHTS).write_text("")
+    tr._ensure_gigaam_files(target, mx, None)
+    assert files()["weights_int8.safetensors"] == "old personal" and len(built) == 2
+
+    monkeypatch.setattr(tr, "_hf_snapshot", lambda repo_id: pytest.fail("nothing is missing"))
+    tr._ensure_gigaam_files(target, mx, None)
+    assert [p.name for p in target.parent.iterdir()] == ["multilingual_v2"]
 
 
 def test_auto_probe_routes_en_and_ru_to_gigaam_with_ane(monkeypatch, tmp_path):

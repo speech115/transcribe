@@ -421,63 +421,65 @@ def _gigaam_errors(action: str) -> Generator[None, None, None]:
 
 
 GIGAAM_INT8_WEIGHTS = "weights_int8_gs32_fp32.safetensors"
+GIGAAM_FILES = ("tokenizer.model", "config.json", GIGAAM_INT8_WEIGHTS)
 LOG_MEL_FLOOR = math.log(1e-9)
 
 
-def _patch_zapformer_left_pad(model: Any, zap: Any, mx: Any) -> None:
-    """Replace conv1 temporal 0.0 left-pad (log(1.0) impulse) with log-mel silence floor."""
-    embed = getattr(getattr(model, "encoder", None), "encoder_embed", None)
-    if embed is None or not hasattr(embed, "conv1"):
-        return
+def _pad_conv1_with_silence(conv1: Any, mx: Any, nn: Any) -> None:
+    """Pad log-mels with silence: upstream pads with 0.0, a loud impulse before every segment.
 
-    def patched_call(self: Any, x: Any, lengths: Any = None) -> tuple[Any, Any]:
-        if lengths is None:
-            x = mx.expand_dims(x, axis=-1)
-            x = self._act(
-                self.conv1(
-                    mx.pad(x, [(0, 0), (2, 0), (1, 1), (0, 0)], constant_values=LOG_MEL_FLOOR)
-                )
-            )
-            x = self._act(self.conv2(x))
-            x = self._act(self.conv3(x))
-            x = self.convnext(x)
-            x = self._flatten_nhwc(x)
-            return self.out(x), x.shape[1]
-        cur_len = mx.maximum(lengths.astype(mx.int32), 0)
-        valid = mx.arange(x.shape[1])[None, :] < cur_len[:, None]
-        x = mx.expand_dims(x * valid[..., None].astype(x.dtype), axis=-1)
-        x = self._act(
-            self.conv1(mx.pad(x, [(0, 0), (2, 0), (1, 1), (0, 0)], constant_values=LOG_MEL_FLOOR))
-        )
-        x = x * valid[:, :, None, None].astype(x.dtype)
-        x = self._act(self.conv2(x))
-        cur_len = (cur_len + 1) // 2
-        valid = mx.arange(x.shape[1])[None, :] < cur_len[:, None]
-        x = x * valid[:, :, None, None].astype(x.dtype)
-        x = self._act(self.conv3(x))
-        cur_len = (cur_len + 1) // 2
-        valid = mx.arange(x.shape[1])[None, :] < cur_len[:, None]
-        x = x * valid[:, :, None, None].astype(x.dtype)
-        x = self.convnext(x)
-        x = self._flatten_nhwc(x)
-        return self.out(x) * valid[..., None].astype(x.dtype), cur_len
+    Whole segments only: `stream_forward` passes cached frames where this expects the pad.
+    """
 
-    embed.__class__ = type(
-        "FloorPaddedZapformerFrontend", (zap.ZapformerFrontend,), {"__call__": patched_call}
-    )
+    def call(self: Any, x: Any) -> Any:
+        pad = [(0, 0), (2, 0), (1, 1), (0, 0)]
+        return nn.Conv2d.__call__(self, mx.pad(x[:, 2:, 1:-1], pad, constant_values=LOG_MEL_FLOOR))
+
+    conv1.__class__ = type("SilencePaddedConv2d", (nn.Conv2d,), {"__call__": call})
 
 
 def _ru_language_hint(model: Any, mx: Any) -> str:
-    """Avoid double-mixing ru-en when weights already blend slot 0 (auto) and slot 1 (ru)."""
-    lang_emb = getattr(model, "language_embedding", None)
-    weight = getattr(lang_emb, "weight", None)
-    if (
-        weight is not None
-        and getattr(weight, "shape", (0,))[0] >= 2
-        and bool(mx.allclose(weight[0], weight[1], atol=1e-4).item())
-    ):
-        return "ru"
-    return "ru-en"
+    """Fine-tuned weights already blend English into slot 1 (ru), so "ru-en" would mix it twice."""
+    weight = model.language_embedding.weight
+    return "ru" if mx.allclose(weight[0], weight[1], atol=1e-4).item() else "ru-en"
+
+
+def _quantize_gigaam(model: Any, nn: Any) -> None:
+    def pred(path: str, mod: Any) -> bool:
+        w = int(mod.weight.shape[-1]) if isinstance(mod, nn.Linear) else 0
+        return (
+            w >= 256 and w % 32 == 0 and not any(k in path for k in ("language", "head", "joint"))
+        )
+
+    nn.quantize(model, group_size=32, bits=8, class_predicate=pred)
+
+
+def _build_gigaam_weights(src: Path, dest: Path, mx: Any, nn: Any) -> None:
+    gigaam = importlib.import_module("gigaam_mlx")
+    tree_flatten = importlib.import_module("mlx.utils").tree_flatten
+    model, _ = gigaam.load_model("multilingual_v2", repo_id=str(src), dtype="float32")
+    _quantize_gigaam(model, nn)
+    mx.save_safetensors(str(dest), dict(tree_flatten(model.parameters())))
+
+
+def _ensure_gigaam_files(target: Path, mx: Any, nn: Any) -> None:
+    """Create only the missing files: the others may be fine-tuned weights with no other copy."""
+    missing = [
+        n for n in GIGAAM_FILES if not (target / n).is_file() or not (target / n).stat().st_size
+    ]
+    if not missing:
+        return
+    src = Path(_hf_snapshot(GIGAAM_REPO))
+    target.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".gigaam-", dir=target.parent) as tmp_dir:
+        for name in missing:
+            staged = Path(tmp_dir) / name
+            if name == GIGAAM_INT8_WEIGHTS:
+                _build_gigaam_weights(src, staged, mx, nn)
+            else:
+                shutil.copy2(src / name, staged)
+            os.replace(staged, target / name)
+    mx.clear_cache()
 
 
 def _load_gigaam() -> tuple[Any, Any, Any]:
@@ -489,42 +491,16 @@ def _load_gigaam() -> tuple[Any, Any, Any]:
         spm = importlib.import_module("sentencepiece")
         gigaam = importlib.import_module("gigaam_mlx")
         zap = importlib.import_module("gigaam_mlx.zapformer")
-        tree_flatten = importlib.import_module("mlx.utils").tree_flatten
     except ImportError as exc:
         raise RunError(f"gigaam-mlx не установлен: {exc}; переустановите CLI") from exc
     mx.set_cache_limit(256 * 1024 * 1024)
     target = GIGAAM_INT8_CACHE_ROOT / "multilingual_v2"
-
-    def pred(path: str, mod: Any) -> bool:
-        w = int(mod.weight.shape[-1]) if isinstance(mod, nn.Linear) else 0
-        return (
-            w >= 256 and w % 32 == 0 and not any(k in path for k in ("language", "head", "joint"))
-        )
-
-    if not all(
-        (target / n).is_file() and (target / n).stat().st_size > 0
-        for n in (GIGAAM_INT8_WEIGHTS, "tokenizer.model", "config.json")
-    ):
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".gigaam-", dir=target.parent) as tmp_dir:
-            staged, src = Path(tmp_dir) / "out", Path(_hf_snapshot(GIGAAM_REPO))
-            staged.mkdir()
-            fp32, _ = gigaam.load_model("multilingual_v2", repo_id=str(src), dtype="float32")
-            nn.quantize(fp32, group_size=32, bits=8, class_predicate=pred)
-            mx.eval(fp32.parameters())
-            mx.save_safetensors(
-                str(staged / GIGAAM_INT8_WEIGHTS), dict(tree_flatten(fp32.parameters()))
-            )
-            for n in ("tokenizer.model", "config.json"):
-                shutil.copy2(src / n, staged / n)
-            shutil.rmtree(target, ignore_errors=True)
-            os.replace(staged, target)
-            mx.clear_cache()
+    _ensure_gigaam_files(target, mx, nn)
 
     model = zap.GigaAMMultilingualV2MLX()
-    nn.quantize(model, group_size=32, bits=8, class_predicate=pred)
+    _quantize_gigaam(model, nn)
     model.load_weights(str(target / GIGAAM_INT8_WEIGHTS))
-    _patch_zapformer_left_pad(model, zap, mx)
+    _pad_conv1_with_silence(model.encoder.encoder_embed.conv1, mx, nn)
     model.eval()
     _gigaam_cache.append(
         (
@@ -654,8 +630,8 @@ def _run_gigaam(wav: Path, lang: str) -> tuple[WordTiming, ...]:
             )
 
         if lang == "ru":
-            ru_hint = _ru_language_hint(model, mx)
-            segs = _retry_as_russian(wav, recognize(wav, ru_hint, vad), recognize)
+            hint = _ru_language_hint(model, mx)
+            segs = _retry_as_russian(wav, recognize(wav, hint, vad), recognize)
         else:
             segs = recognize(wav, lang, vad)
         mx.clear_cache()
