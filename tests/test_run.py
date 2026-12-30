@@ -234,6 +234,32 @@ def test_english_replies_in_a_bilingual_call_are_kept(monkeypatch, tmp_path):
     assert retried == []
 
 
+def test_ru_language_hint_skips_double_mix_for_preblended_weights():
+    class FakeArray:
+        def __init__(self, vals):
+            self.vals = vals
+            self.shape = (len(vals), len(vals[0]))
+
+        def __getitem__(self, idx):
+            return self.vals[idx]
+
+    class FakeMx:
+        @staticmethod
+        def allclose(a, b, atol=1e-4):
+            ok = all(abs(x - y) <= atol for x, y in zip(a, b, strict=True))
+            return types.SimpleNamespace(item=lambda: ok)
+
+    blended = types.SimpleNamespace(
+        language_embedding=types.SimpleNamespace(weight=FakeArray([[0.5, 0.5], [0.5, 0.5]]))
+    )
+    stock = types.SimpleNamespace(
+        language_embedding=types.SimpleNamespace(weight=FakeArray([[0.0, 1.0], [1.0, 0.0]]))
+    )
+    assert tr._ru_language_hint(blended, FakeMx) == "ru"
+    assert tr._ru_language_hint(stock, FakeMx) == "ru-en"
+    assert tr._ru_language_hint(None, FakeMx) == "ru-en"
+
+
 def test_auto_probe_routes_en_and_ru_to_gigaam_with_ane(monkeypatch, tmp_path):
     wav = tmp_path / "clip.wav"
     wav.write_bytes(b"wav")
