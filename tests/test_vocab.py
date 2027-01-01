@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from transcribe import RunError
-from transcribe.vocab import apply_vocab_to_words, load_vocab
+from transcribe.vocab import apply_vocab, load_vocab
 
 
 def test_load_vocab(tmp_path: Path):
@@ -17,7 +17,7 @@ def test_load_vocab(tmp_path: Path):
     assert entries[0].canonical == "GBrain"
     assert entries[0].aliases == ("джибрейн", "жбрейн", "джи брейн")
 
-    with pytest.raises(RunError, match="файл словаря не найден"):
+    with pytest.raises(RunError, match="missing"):
         load_vocab(tmp_path / "missing.txt")
 
 
@@ -30,7 +30,7 @@ def test_apply_vocab_multiword_punctuation_and_case(tmp_path: Path):
         {"start": 0.7, "end": 1.1, "text": "antigravity!"},
         {"start": 1.6, "end": 1.9, "text": "дом"},
     ]
-    assert list(apply_vocab_to_words(words, load_vocab(vocab_file))) == [
+    assert list(apply_vocab(words, load_vocab(vocab_file))) == [
         {"start": 0.0, "end": 0.6, "text": "«GBrain»,"},
         {"start": 0.7, "end": 1.1, "text": "Antigravity!"},
         {"start": 1.6, "end": 1.9, "text": "дом"},
@@ -42,7 +42,7 @@ def test_ordinary_words_close_to_a_term_are_kept(tmp_path: Path):
     vocab_file.write_text("GBrain\nClaude\nNotion\n1Password\npstack\nтайминги\n", encoding="utf-8")
     text = "The brain clause, motion nation password stack тайминга"
     words = [{"start": float(i), "end": i + 0.5, "text": t} for i, t in enumerate(text.split())]
-    res = apply_vocab_to_words(words, load_vocab(vocab_file))
+    res = apply_vocab(words, load_vocab(vocab_file))
     assert " ".join(w["text"] for w in res) == text
 
 
@@ -63,5 +63,5 @@ def test_question_mark_alias_needs_ai_context(tmp_path: Path, text: str, expecte
         "Codex = Codecs, кодекс?, кодексе?\nOpus = опус?\nClaude = клод\n", encoding="utf-8"
     )
     words = [{"start": float(i), "end": i + 0.5, "text": t} for i, t in enumerate(text.split())]
-    res = apply_vocab_to_words(words, load_vocab(vocab_file))
+    res = apply_vocab(words, load_vocab(vocab_file))
     assert " ".join(w["text"] for w in res) == expected

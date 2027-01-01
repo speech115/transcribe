@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from transcribe.run import ARTIFACT_NAMES
+from transcribe.artifacts import ARTIFACT_NAMES
 
 FORBIDDEN_MEDIA_SUFFIXES = frozenset(
     {
@@ -63,3 +63,9 @@ def test_tracked_repo_has_no_media_transcripts_or_engine_json():
     )
     tracked = [line for line in proc.stdout.splitlines() if line]
     assert find_forbidden_repo_paths(tracked) == []
+
+
+def test_source_files_stay_short_enough_to_read_whole():
+    source = Path(__file__).resolve().parents[1] / "src/transcribe"
+    lengths = {path.name: len(path.read_text().splitlines()) for path in source.glob("*.py")}
+    assert {name: n for name, n in lengths.items() if n > 300} == {}

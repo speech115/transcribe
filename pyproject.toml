@@ -7,7 +7,7 @@ name = "transcribe"
 version = "0.8.0"
 description = "Local offline transcription with optional speaker diarization"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{name = "speech115"}]
@@ -32,31 +32,40 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py312"
 line-length = 100
 
+# Limits for AI-written code: no swallowed errors, casts, blanket ignores or boolean
+# positional flags, and functions short enough to read whole.
 [tool.ruff.lint]
 select = [
-    "E", "W", "F", "I", "B", "C4", "C90", "UP", "SIM", "RET", "PIE", "ARG", "T20", "ANN", "PLR", "RUF",
+    "E", "W", "F", "I", "B", "C4", "C90", "UP", "SIM", "RET", "PIE", "ARG", "T20", "ANN", "PLR",
+    "RUF", "BLE", "PGH", "ERA", "FBT", "TID",
 ]
-ignore = ["ANN401", "PLR2004", "RUF001", "RUF002", "RUF003"]
+ignore = ["PLR2004", "RUF001", "RUF002", "RUF003", "SIM905"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typing.cast".msg = "Parse outside data into a type where it enters (see transcribe.parsing)."
 
 [tool.ruff.lint.mccabe]
-max-complexity = 10
+max-complexity = 8
 
 [tool.ruff.lint.pylint]
-max-branches = 10
-max-statements = 35
-max-args = 7
-max-returns = 6
+max-branches = 8
+max-statements = 30
+max-args = 5
+max-returns = 4
 
 [tool.ruff.lint.per-file-ignores]
 "src/transcribe/cli.py" = ["T201"]
-"scripts/*" = ["T201"]
-"tests/*" = ["ANN", "ARG", "C901", "PLR0912", "PLR0913", "PLR0915", "T201"]
+# `Any` is the raw form of engine output and JSON; these files turn it into types.
+"src/transcribe/{gigaam,fluid,voices}.py" = ["ANN401"]
+"scripts/*" = ["T201", "ANN401", "C901"]
+"tests/*" = ["ANN", "ARG", "C901", "FBT", "PLR0912", "PLR0913", "PLR0915", "PLR0917", "T201"]
 "setup.py" = ["ANN"]
 
 [tool.pyright]
 include = ["src"]
-pythonVersion = "3.10"
+pythonVersion = "3.12"
 typeCheckingMode = "strict"
+reportUnnecessaryTypeIgnoreComment = true

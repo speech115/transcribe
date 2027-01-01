@@ -1,185 +1,138 @@
 import sys
 import types
-from contextlib import redirect_stderr
-from io import StringIO
+from pathlib import Path
 
-from transcribe import cli
-from transcribe.run import RunError, RunOptions, RunResult
+import pytest
+
+from transcribe import RunError, cli, fluid
+from transcribe.artifacts import OutDir, format_duration
+from transcribe.run import Asr, OutRoot, RunOptions, RunResult
+from transcribe.voices import Voice, add_voice
 
 
-def test_cli_batch_continues_after_error(monkeypatch, tmp_path):
+@pytest.fixture
+def runs(monkeypatch, tmp_path):
+    """Calls of `run`; "bad.wav" fails."""
     calls = []
+    transcript = tmp_path / "transcript.md"
+    transcript.write_text("hello\n")
 
-    def fake_run(source, **kwargs):
-        calls.append(source)
+    def fake_run(source, dest, opts):
+        calls.append((source, dest, opts))
         if source == "bad.wav":
             raise RunError("файл не найден")
-        (tmp_path / "transcript.md").write_text("hello\n")
-        return RunResult(
-            tmp_path,
-            tmp_path / "transcript.md",
-            tmp_path / "transcript.json",
-            tmp_path / "manifest.json",
-            1,
-            2,
-            "en",
-        )
+        return RunResult((transcript, tmp_path / "manifest.json"), 1, 754.0, "ru", "CoreML boom")
 
     monkeypatch.setattr(cli, "run", fake_run)
-    err = StringIO()
-    with redirect_stderr(err):
-        rc = cli.main(["good.wav", "bad.wav"])
-    assert rc == 1
-    assert calls == ["good.wav", "bad.wav"]
-    assert "bad.wav" in err.getvalue()
+    return calls
 
 
-def test_cli_transcript_stdout_and_summary_stderr(monkeypatch, tmp_path, capsys):
-    md = tmp_path / "transcript.md"
-    md.write_text("---\n\nhello\n")
-    result = RunResult(
-        tmp_path, md, tmp_path / "transcript.json", tmp_path / "manifest.json", 1, 2, "ru"
-    )
-    monkeypatch.setattr(cli, "run", lambda *a, **k: result)
+def test_batch_continues_after_an_error(runs, capsys):
+    assert cli.main(["bad.wav", "good.wav"]) == 1
+    assert [source for source, _, _ in runs] == ["bad.wav", "good.wav"]
+    out, err = capsys.readouterr()
+    assert out == "hello\n"
+    assert "bad.wav: файл не найден" in err and "manifest.json" in err
+    assert "✓ 1 спикер(ов) · 12:34 · ru" in err and "CoreML boom" in err
+    assert format_duration(3661) == "1:01:01"
+
+
+def test_options_reach_the_run(runs, monkeypatch, tmp_path, voices_file):
+    monkeypatch.setenv("TRANSCRIBE_OUT_ROOT", str(tmp_path / "root"))
     assert cli.main(["call.m4a"]) == 0
-    captured = capsys.readouterr()
-    assert captured.out == md.read_text()
-    assert "✓" in captured.err and str(md) in captured.err
-    assert "Preparing" not in captured.out
+    assert runs[-1][1:] == (OutRoot(tmp_path / "root"), RunOptions())
+
+    vocab = tmp_path / "vocab.txt"
+    vocab.write_text("GBrain\n")
+    add_voice(voices_file, "Аня", [1.0])
+    flags = f"--overwrite --engine parakeet --channels split --denoise --vocab {vocab}".split()
+    assert cli.main(["call.m4a", "--out", str(tmp_path), "--formats", "vtt,srt,vtt", *flags]) == 0
+    _, dest, opts = runs[-1]
+    assert dest == OutDir(tmp_path, overwrite=True)
+    assert (opts.asr, opts.formats) == (Asr("parakeet"), ("srt", "vtt"))
+    assert (opts.channels, opts.denoise) == ("split", True)
+    assert opts.vocab[0].canonical == "GBrain" and opts.voices == {"Аня": Voice((1.0,), 1)}
+
+    monkeypatch.setenv("TRANSCRIBE_VOCAB", str(vocab))
+    assert cli.main(["call.m4a", "--no-voices", "--no-vocab"]) == 0
+    assert (runs[-1][2].voices, runs[-1][2].vocab) == ({}, ())
 
 
-def test_cli_passes_overwrite_and_defaults(monkeypatch, tmp_path):
-    seen = {}
-    md = tmp_path / "transcript.md"
-    md.write_text("text")
-    result = RunResult(
-        tmp_path, md, tmp_path / "transcript.json", tmp_path / "manifest.json", 1, 1, "ru"
-    )
+@pytest.mark.parametrize(
+    "argv", [[], ["a", "--formats", "ass"], ["a", "b", "--out", "x"], ["a", "--channels", "x"]]
+)
+def test_bad_usage_exits_before_any_run(runs, argv):
+    with pytest.raises(SystemExit):
+        cli.main(argv)
+    assert cli.main(["a", "--speakers", "0"]) == 2
+    assert runs == []
 
-    def fake_run(*args, **kwargs):
-        seen.update(kwargs)
-        return result
 
-    monkeypatch.setattr(cli, "run", fake_run)
-    assert cli.main(["call.m4a"]) == 0
-    assert seen["opts"] == RunOptions()
-
-    assert (
-        cli.main(["call.m4a", "--out", str(tmp_path), "--overwrite", "--engine", "parakeet"]) == 0
-    )
-    assert seen["opts"].overwrite is True
-    assert seen["opts"].asr_engine == "parakeet"
+def test_default_output_root(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("TRANSCRIBE_OUT_ROOT", raising=False)
+    assert cli.default_out_root() == tmp_path / "Downloads/transcripts"
+    config = tmp_path / ".config/transcribe/out_root"
+    config.parent.mkdir(parents=True)
+    config.write_text("~/Custom/Transcripts\n")
+    assert cli.default_out_root() == tmp_path / "Custom/Transcripts"
+    monkeypatch.setenv("TRANSCRIBE_OUT_ROOT", "~/EnvRoot")
+    assert cli.default_out_root() == tmp_path / "EnvRoot"
 
 
 def test_skill_command_prints_bundled_resource(monkeypatch, capsys, tmp_path):
     skill = tmp_path / "share/transcribe/skills/transcribe/SKILL.md"
+    monkeypatch.setattr(cli.sysconfig, "get_path", lambda name: str(tmp_path))
+    assert cli.main(["skill"]) == 2
     skill.parent.mkdir(parents=True)
     skill.write_text("name: transcribe\n")
-    monkeypatch.setattr(cli.sysconfig, "get_path", lambda name: str(tmp_path))
     assert cli.main(["skill"]) == 0
     assert "name: transcribe" in capsys.readouterr().out
 
 
-def test_doctor_command_reports_preflight(monkeypatch, capsys, tmp_path):
-    binary = tmp_path / "engine"
-    binary.write_text("engine")
-    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/ffmpeg")
-    monkeypatch.setattr(cli, "FLUID", binary)
-    monkeypatch.setattr(cli, "_probe_gigaam", lambda: (True, True))
-    monkeypatch.setattr(cli, "run_diarization", lambda *a, **k: {"segments": []})
-    assert cli.main(["doctor"]) == 0
-    out = capsys.readouterr().out
-    assert "gigaam_mlx=ok" in out
-    assert "mlx_metal=ok" in out
-    assert "diarization=ok" in out
-
-
-def test_doctor_fails_when_gigaam_missing(monkeypatch, capsys, tmp_path):
-    binary = tmp_path / "engine"
-    binary.touch()
-    monkeypatch.setattr(cli, "FLUID", binary)
+@pytest.fixture
+def healthy(monkeypatch):
+    metal = types.SimpleNamespace(is_available=lambda: True)
+    monkeypatch.setitem(sys.modules, "gigaam_mlx", types.ModuleType("gigaam_mlx"))
+    monkeypatch.setitem(sys.modules, "mlx", types.ModuleType("mlx"))
+    monkeypatch.setitem(sys.modules, "mlx.core", types.SimpleNamespace(metal=metal))
     monkeypatch.setattr("shutil.which", lambda name: "/synthetic/tool")
-    monkeypatch.setattr(cli, "_probe_gigaam", lambda: (False, False))
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "line"),
+    [
+        (None, 0, "diarization=ok"),
+        ("FluidAudio: Failed to process audio file (offline mode): noSpeechDetected", 0, "=ok"),
+        ("CoreML: permission denied", 2, "diarization=failed"),
+    ],
+)
+def test_doctor_runs_the_diarizer(healthy, monkeypatch, capsys, error, code, line):
+    def diarize(wav: Path, *args):
+        assert wav.stat().st_size > 16000
+        if error:
+            raise RunError(error)
+
+    monkeypatch.setattr(fluid, "diarize", diarize)
+    assert cli.main(["doctor"]) == code
+    out, err = capsys.readouterr()
+    assert "gigaam_mlx=ok" in out and "mlx_metal=ok" in out and line in out
+    assert code == 0 or error in err
+
+
+def test_doctor_fails_when_gigaam_is_missing(healthy, monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "gigaam_mlx", None)
     assert cli.main(["doctor"]) == 2
     assert "gigaam_mlx=missing" in capsys.readouterr().out
 
 
-def test_doctor_preserves_diarization_error(monkeypatch, capsys, tmp_path):
-    binary = tmp_path / "engine"
-    binary.touch()
-    monkeypatch.setattr(cli, "FLUID", binary)
-    monkeypatch.setattr("shutil.which", lambda name: "/synthetic/tool")
-    monkeypatch.setattr(cli, "_probe_gigaam", lambda: (True, True))
-
-    def fail(*args, **kwargs):
-        raise RunError("CoreML: permission denied")
-
-    monkeypatch.setattr(cli, "run_diarization", fail)
-    assert cli.main(["doctor"]) == 2
-    captured = capsys.readouterr()
-    assert "diarization=failed" in captured.out
-    assert "CoreML: permission denied" in captured.err
-
-
-def test_doctor_accepts_offline_nospeech_on_silence_probe(monkeypatch, capsys, tmp_path):
-    binary = tmp_path / "engine"
-    binary.touch()
-    monkeypatch.setattr(cli, "FLUID", binary)
-    monkeypatch.setattr("shutil.which", lambda name: "/synthetic/tool")
-    monkeypatch.setattr(cli, "_probe_gigaam", lambda: (True, True))
-
-    def fail_no_speech(*args, **kwargs):
-        raise RunError("FluidAudio: Failed to process audio file (offline mode): noSpeechDetected")
-
-    monkeypatch.setattr(cli, "run_diarization", fail_no_speech)
-    assert cli.main(["doctor"]) == 0
-    assert "diarization=ok" in capsys.readouterr().out
-
-
-def test_probe_gigaam_handles_missing_and_present_modules(monkeypatch):
-    monkeypatch.setitem(sys.modules, "gigaam_mlx", None)
-    assert cli._probe_gigaam() == (False, False)
-
-    fake_mlx = types.ModuleType("mlx")
-    fake_core = types.SimpleNamespace(metal=types.SimpleNamespace(is_available=lambda: True))
-    fake_mlx.core = fake_core
-    monkeypatch.setitem(sys.modules, "gigaam_mlx", types.ModuleType("gigaam_mlx"))
-    monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
-    monkeypatch.setitem(sys.modules, "mlx.core", fake_core)
-    assert cli._probe_gigaam() == (True, True)
-
-
-def test_voice_subcommands_and_vocab_flags(monkeypatch, capsys, tmp_path):
-    store = tmp_path / "voices.json"
-    vocab = tmp_path / "vocab.txt"
-    vocab.write_text("GBrain\n", encoding="utf-8")
-    monkeypatch.setenv("TRANSCRIBE_VOICES", str(store))
-
-    monkeypatch.setattr(cli, "enroll_voice", lambda *a, **k: ("S1", 1))
-    assert cli.main(["voice", "add", "Серёжа", str(tmp_path), "--speaker", "S1"]) == 0
+def test_voice_commands(monkeypatch, capsys, voices_file):
+    monkeypatch.setattr(cli, "enroll_voice", lambda *args: ("S1", 1))
+    assert cli.main(["voice", "add", "Серёжа", "call", "--speaker", "S1"]) == 0
     assert "Серёжа <- S1 (1 sample(s))" in capsys.readouterr().out
-
-    from transcribe.voices import upsert_voice
-
-    upsert_voice(store, "Серёжа", [1.0, 0.0])
+    add_voice(voices_file, "Серёжа", [1.0, 0.0])
     assert cli.main(["voice", "list"]) == 0
     assert "Серёжа\t1" in capsys.readouterr().out
-
     assert cli.main(["voice", "remove", "Серёжа"]) == 0
     assert "removed: Серёжа" in capsys.readouterr().out
     assert cli.main(["voice", "remove", "Серёжа"]) == 2
-
-    seen = {}
-    md = tmp_path / "transcript.md"
-    md.write_text("ok")
-    res = RunResult(
-        tmp_path, md, tmp_path / "transcript.json", tmp_path / "manifest.json", 1, 1, "ru"
-    )
-    monkeypatch.setattr(cli, "run", lambda *a, **k: seen.update(k) or res)
-    assert cli.main(["call.m4a", "--vocab", str(vocab), "--no-voices"]) == 0
-    assert seen["opts"].vocab == vocab
-    assert seen["opts"].voices is False
-
-    assert cli.main(["call.m4a", "--channels", "split", "--denoise"]) == 0
-    assert seen["opts"].channels == "split"
-    assert seen["opts"].denoise is True
