@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 
 from transcribe import RunError, fluid, gigaam, media
-from transcribe.run import Asr, RunOptions, _transcribe
+from transcribe.run import RunOptions, _transcribe
 
-OPTS = RunOptions(asr=Asr("gigaam", "ru"))
+OPTS = RunOptions(lang="ru")
 WORDS = ({"start": 0.0, "end": 1.0, "text": "привет"},)
 
 
@@ -71,22 +71,7 @@ def test_recognition_and_diarization_overlap(monkeypatch, tmp_path):
     _patch_engines(monkeypatch, _engine_script(tmp_path))
     transcript = _transcribe(tmp_path / "audio.wav", OPTS)
     assert transcript.words == WORDS and transcript.speakers == 2
-    assert transcript.diarization.status == "success" and transcript.asr_s > 0
-
-
-def test_diarization_reports_its_own_time(monkeypatch, tmp_path):
-    def slow_asr(wav, lang):
-        time.sleep(0.6)
-        return WORDS
-
-    binary = tmp_path / "engine"
-    binary.write_text(
-        '#!/bin/sh\nsleep 0.2\nfor last; do :; done\necho \'{"segments": []}\' > "$last"\n'
-    )
-    binary.chmod(0o700)
-    monkeypatch.setattr(fluid, "BINARY", binary)
-    monkeypatch.setattr(gigaam, "transcribe", slow_asr)
-    assert 0.2 <= _transcribe(tmp_path / "a.wav", OPTS).diarization.elapsed_s < 0.6
+    assert transcript.diarization.error is None
 
 
 def test_asr_failure_stops_diarization_and_cleans_temporary_files(monkeypatch, tmp_path):
@@ -106,7 +91,7 @@ def test_interrupt_reaps_both_processes_and_removes_temporary_files(tmp_path):
         "from transcribe import fluid, gigaam, media, run; "
         "fluid.BINARY = Path(sys.argv[2]); "
         "gigaam.transcribe = lambda w, l: media.run_cmd([fluid.BINARY, 'gigaam', w]); "
-        "run._transcribe(Path(sys.argv[3]), run.RunOptions(asr=run.Asr('gigaam')))"
+        "run._transcribe(Path(sys.argv[3]), run.RunOptions(lang='ru'))"
     )
     source = str(Path(__file__).resolve().parents[1] / "src")
     with subprocess.Popen(

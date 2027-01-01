@@ -3,7 +3,6 @@ from __future__ import annotations
 import re
 import sys
 import tempfile
-import time
 from dataclasses import dataclass, field, replace
 from itertools import chain, count
 from pathlib import Path
@@ -11,7 +10,6 @@ from pathlib import Path
 from . import RunError, fluid, gigaam
 from .artifacts import (
     ARTIFACT_NAMES,
-    Engine,
     OutDir,
     SubtitleFormat,
     Transcript,
@@ -27,12 +25,6 @@ from .voices import Voice, VoiceStore
 
 
 @dataclass(frozen=True, slots=True)
-class Asr:
-    engine: Engine
-    lang: str = "auto"
-
-
-@dataclass(frozen=True, slots=True)
 class OutRoot:
     """A new folder named after the source is created inside."""
 
@@ -45,7 +37,7 @@ type Destination = OutDir | OutRoot
 @dataclass(frozen=True, slots=True)
 class RunOptions:
     speakers: Speakers = "auto"
-    asr: Asr | None = None  # None: listen to the recording and decide
+    lang: str = "auto"
     formats: tuple[SubtitleFormat, ...] = ()
     vocab: tuple[VocabEntry, ...] = ()
     voices: VoiceStore = field(default_factory=dict[str, Voice])
@@ -54,10 +46,8 @@ class RunOptions:
 @dataclass(frozen=True, slots=True)
 class RunResult:
     files: tuple[Path, ...]  # transcript.md comes first
-    speakers: int
+    transcript: Transcript
     duration_s: float
-    language: str
-    diar_error: str | None = None
 
 
 def _stage(text: str) -> None:
@@ -66,31 +56,15 @@ def _stage(text: str) -> None:
         sys.stderr.flush()
 
 
-def pick_asr(engine: str, lang: str) -> Asr | None:
-    lang = lang.strip().lower() or "auto"
-    if engine == "gigaam" or (engine == "auto" and lang in gigaam.LANGS):
-        return Asr("gigaam", lang)
-    return None if engine == lang == "auto" else Asr("parakeet", lang)
-
-
 def _recognize(wav: Path, opts: RunOptions) -> Transcript:
-    started = time.perf_counter()
-    asr = opts.asr
-    if asr is None:
-        heard = gigaam.probe_language(wav)
-        asr = Asr("gigaam", "ru" if heard == "mixed" else heard)
-    if asr.engine == "gigaam":
-        words, lang = gigaam.transcribe(wav, asr.lang), asr.lang
-    else:
-        words, heard = fluid.transcribe(wav, asr.lang)
-        lang = heard if asr.lang == "auto" else asr.lang
-    seconds = time.perf_counter() - started
+    lang = gigaam.probe_language(wav) if opts.lang == "auto" else opts.lang
+    lang = "ru" if lang == "mixed" else lang
+    words = apply_vocab(gigaam.transcribe(wav, lang), opts.vocab)
     if not words:
         raise RunError("ASR вернул пустой результат")
-    words = apply_vocab(words, opts.vocab)
     if lang == "auto":
         lang = detect_language(" ".join(w["text"] for w in words))
-    return Transcript(words, asr.engine, lang, seconds, Diarization(requested=False))
+    return Transcript(words, lang)
 
 
 def _transcribe(wav: Path, opts: RunOptions) -> Transcript:
@@ -138,10 +112,4 @@ def run(raw: str, dest: Destination, opts: RunOptions) -> RunResult:
     }
     files = render(source, media, transcript, opts.formats, details)
     publish(out, files)
-    return RunResult(
-        files=tuple(out.path / name for name in files),
-        speakers=transcript.speakers,
-        duration_s=media.duration,
-        language=transcript.language,
-        diar_error=transcript.diarization.error,
-    )
+    return RunResult(tuple(out.path / name for name in files), transcript, media.duration)

@@ -1,12 +1,11 @@
-import sys
-import types
 from pathlib import Path
 
 import pytest
 
-from transcribe import RunError, cli, fluid
-from transcribe.artifacts import OutDir, format_duration
-from transcribe.run import Asr, OutRoot, RunOptions, RunResult
+from transcribe import RunError, cli, enroll
+from transcribe.artifacts import OutDir, Transcript, format_duration
+from transcribe.fluid import Diarization
+from transcribe.run import OutRoot, RunOptions, RunResult
 from transcribe.voices import Voice, add_voice
 
 
@@ -21,7 +20,8 @@ def runs(monkeypatch, tmp_path):
         calls.append((source, dest, opts))
         if source == "bad.wav":
             raise RunError("файл не найден")
-        return RunResult((transcript, tmp_path / "manifest.json"), 1, 754.0, "ru", "CoreML boom")
+        done = Transcript((), "ru", Diarization(error="CoreML boom"))
+        return RunResult((transcript, tmp_path / "manifest.json"), done, 754.0)
 
     monkeypatch.setattr(cli, "run", fake_run)
     return calls
@@ -45,11 +45,11 @@ def test_options_reach_the_run(runs, monkeypatch, tmp_path, voices_file):
     vocab = tmp_path / "vocab.txt"
     vocab.write_text("GBrain\n")
     add_voice(voices_file, "Аня", [1.0])
-    flags = f"--overwrite --engine parakeet --vocab {vocab}".split()
+    flags = f"--overwrite --lang EN --vocab {vocab}".split()
     assert cli.main(["call.m4a", "--out", str(tmp_path), "--formats", "vtt,srt,vtt", *flags]) == 0
     _, dest, opts = runs[-1]
     assert dest == OutDir(tmp_path, overwrite=True)
-    assert (opts.asr, opts.formats) == (Asr("parakeet"), ("srt", "vtt"))
+    assert (opts.lang, opts.formats) == ("en", ("srt", "vtt"))
     assert opts.vocab[0].canonical == "GBrain" and opts.voices == {"Аня": Voice((1.0,), 1)}
 
     monkeypatch.setenv("TRANSCRIBE_VOCAB", str(vocab))
@@ -58,7 +58,7 @@ def test_options_reach_the_run(runs, monkeypatch, tmp_path, voices_file):
 
 
 @pytest.mark.parametrize(
-    "argv", [[], ["a", "--formats", "ass"], ["a", "b", "--out", "x"], ["a", "--engine", "x"]]
+    "argv", [[], ["a", "--formats", "ass"], ["a", "b", "--out", "x"], ["a", "--lang", "cs"]]
 )
 def test_bad_usage_exits_before_any_run(runs, argv):
     with pytest.raises(SystemExit):
@@ -79,48 +79,36 @@ def test_default_output_root(monkeypatch, tmp_path):
     assert cli.default_out_root() == tmp_path / "EnvRoot"
 
 
-def test_skill_command_prints_bundled_resource(monkeypatch, capsys, tmp_path):
-    skill = tmp_path / "share/transcribe/skills/transcribe/SKILL.md"
-    monkeypatch.setattr(cli.sysconfig, "get_path", lambda name: str(tmp_path))
-    assert cli.main(["skill"]) == 2
-    skill.parent.mkdir(parents=True)
-    skill.write_text("name: transcribe\n")
-    assert cli.main(["skill"]) == 0
-    assert "name: transcribe" in capsys.readouterr().out
-
-
 @pytest.fixture
 def healthy(monkeypatch):
-    metal = types.SimpleNamespace(is_available=lambda: True)
-    monkeypatch.setitem(sys.modules, "gigaam_mlx", types.ModuleType("gigaam_mlx"))
-    monkeypatch.setitem(sys.modules, "mlx", types.ModuleType("mlx"))
-    monkeypatch.setitem(sys.modules, "mlx.core", types.SimpleNamespace(metal=metal))
     monkeypatch.setattr("shutil.which", lambda name: "/synthetic/tool")
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: name)
+    monkeypatch.setattr(cli, "run_cmd", lambda cmd: Path(cmd[-1]).touch())
 
 
 @pytest.mark.parametrize(
-    ("error", "code", "line"),
+    ("error", "code"),
     [
-        (None, 0, "diarization=ok"),
-        ("FluidAudio: Failed to process audio file (offline mode): noSpeechDetected", 0, "=ok"),
-        ("CoreML: permission denied", 2, "diarization=failed"),
+        (None, 0),
+        ("FluidAudio: Failed to process audio file (offline mode): noSpeechDetected", 0),
+        ("CoreML: permission denied", 2),
     ],
 )
-def test_doctor_runs_the_diarizer(healthy, monkeypatch, capsys, error, code, line):
-    def diarize(wav: Path, *args):
-        assert wav.stat().st_size > 16000
+def test_doctor_runs_the_diarizer(healthy, monkeypatch, capsys, error, code):
+    def diarize(*args):
         if error:
             raise RunError(error)
+        return Diarization()
 
-    monkeypatch.setattr(fluid, "diarize", diarize)
+    monkeypatch.setattr(enroll, "_diarize_media", diarize)
     assert cli.main(["doctor"]) == code
     out, err = capsys.readouterr()
-    assert "gigaam_mlx=ok" in out and "mlx_metal=ok" in out and line in out
+    assert "gigaam_mlx=ok" in out and ("diarization=ok" in out) == (code == 0)
     assert code == 0 or error in err
 
 
 def test_doctor_fails_when_gigaam_is_missing(healthy, monkeypatch, capsys):
-    monkeypatch.setitem(sys.modules, "gigaam_mlx", None)
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
     assert cli.main(["doctor"]) == 2
     assert "gigaam_mlx=missing" in capsys.readouterr().out
 

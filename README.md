@@ -11,11 +11,10 @@ uv tool install git+https://github.com/speech115/transcribe.git
 
 Requires `ffmpeg`; install `yt-dlp` for YouTube sources.
 
-Verify the installed executable and print the bundled agent skill with:
+Verify the installed executable with:
 
 ```bash
 transcribe doctor
-transcribe skill
 ```
 
 ## Quick start

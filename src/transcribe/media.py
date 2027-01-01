@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import subprocess
 import tempfile
-import time
 import wave
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
@@ -34,8 +33,6 @@ class Media:
     title: str
     audio: Path
     duration: float
-    started: float  # time.perf_counter() before the download
-    prep_s: float
 
 
 def _log() -> IO[str]:
@@ -92,17 +89,17 @@ def parse_source(raw: str) -> Source:
 
 
 def prepare(source: Source, workdir: Path) -> Media:
-    started = time.perf_counter()
     match source:
         case LocalFile(path):
             title = path.stem
         case YouTube(url):
             path, title = _download(url, workdir)
-    downloaded = time.perf_counter()
-    audio = _extract(path, workdir / "audio_16k.wav")
+    audio = workdir / "audio_16k.wav"
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-ar", str(RATE), "-ac", "1", audio]
+    run_cmd(cmd)
     with wave.open(str(audio), "rb") as wf:
         duration = wf.getnframes() / wf.getframerate()
-    return Media(title, audio, duration, started, time.perf_counter() - downloaded)
+    return Media(title, audio, duration)
 
 
 def _download(url: str, workdir: Path) -> tuple[Path, str]:
@@ -112,9 +109,3 @@ def _download(url: str, workdir: Path) -> tuple[Path, str]:
     if not files:
         raise RunError("yt-dlp не скачал аудио")
     return files[0], (out.strip().splitlines() or ["youtube"])[-1].strip()
-
-
-def _extract(src: Path, out: Path) -> Path:
-    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-ar", str(RATE), "-ac", "1", out]
-    run_cmd(cmd)
-    return out

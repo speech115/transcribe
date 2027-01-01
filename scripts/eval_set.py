@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(os.environ.get("TRANSCRIBE_EVAL", "~/Documents/transcribe-eval")).expanduser()
+FLUID = Path(__file__).resolve().parents[1] / "vendor/fluidaudiocli"
 PAGE = Path(__file__).with_name("eval_review.html")
 Token = tuple[str, str]  # normalized word, speaker
 
@@ -99,6 +100,16 @@ def transcribe(binary: str, clip: Path, args: Sequence[str]) -> dict[str, Any]:
         return json.loads((Path(tmp) / "transcript.json").read_text(encoding="utf-8"))
 
 
+def parakeet_words(clip: Path) -> list[dict[str, Any]]:
+    """A second opinion on the draft, shown next to it on the review page."""
+    with tempfile.TemporaryDirectory(prefix="transcribe-eval-") as tmp:
+        out = Path(tmp) / "reply.json"
+        cmd = [FLUID, "transcribe", clip, "--word-timestamps", "--model-version", "ultra"]
+        subprocess.run([*cmd, "--output-json", out], check=True, capture_output=True)
+        timings = read_json(out)["wordTimings"]
+    return [{"start": w["startTime"], "end": w["endTime"], "text": w["word"]} for w in timings]
+
+
 def read_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -118,15 +129,13 @@ def add_clip(name: str, source: Path, start: float, length: float, note: str) ->
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-ss", str(start), "-t", str(length)]
     subprocess.run([*cmd, "-i", str(source), "-map", "0:a:0", str(clip)], check=True)
     draft = transcribe("transcribe", clip, [])
-    other = "gigaam" if "parakeet" in draft["engine"] else "parakeet"
-    second = transcribe("transcribe", clip, ["--engine", other, "--speakers", "off"])
     turns = [
         {"speaker": t["speaker"] or "S1", "start": round(t["start"], 2), "text": t["text"]}
         for t in draft["turns"]
     ]
     write_json(
         folder / "meta.json",
-        {"note": note, "source": str(source), "start": start, "second": second["words"]},
+        {"note": note, "source": str(source), "start": start, "second": parakeet_words(clip)},
     )
     write_json(folder / "ref.json", {"done": False, "turns": turns})
     print(f"{name}: {len(turns)} реплик, спикеров {draft['speakers']}")

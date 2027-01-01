@@ -1,30 +1,24 @@
-"""The files of a finished transcript: rendering, atomic publishing, renaming a speaker."""
+"""The files of a finished transcript: rendering and atomic publishing."""
 
 from __future__ import annotations
 
 import json
 import os
-import re
 import tempfile
-import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
-from . import RunError, Word, parsing
+from . import RunError, Word
 from .fluid import Diarization
 from .media import LocalFile, Media, Source, YouTube
 from .turns import Turn, build_turns
 
-Engine = Literal["gigaam", "parakeet"]
 SubtitleFormat = Literal["srt", "vtt"]
 
-ENGINE_LABELS: Mapping[Engine, str] = {
-    "gigaam": "gigaam-mlx-multilingual_v2",
-    "parakeet": "fluidaudio-parakeet-ultra",
-}
+ENGINE = "gigaam-mlx-multilingual_v2"
 ARTIFACT_NAMES = (
     "transcript.md",
     "transcript.json",
@@ -43,14 +37,13 @@ class OutDir:
 @dataclass(frozen=True, slots=True)
 class Transcript:
     words: tuple[Word, ...]
-    engine: Engine
     language: str
-    asr_s: float
-    diarization: Diarization
+    diarization: Diarization | None = None  # None: not asked for
 
     @property
     def speakers(self) -> int:
-        return max(len({seg.speaker for seg in self.diarization.segments}), 1)
+        segments = self.diarization.segments if self.diarization else ()
+        return max(len({seg.speaker for seg in segments}), 1)
 
 
 def format_duration(seconds: float) -> str:
@@ -71,15 +64,15 @@ def render(
     details: Mapping[str, object] | None = None,
 ) -> dict[str, str]:
     """Contents by file name. `details` go to the manifest as they are."""
-    diar, several = transcript.diarization, transcript.speakers > 1
+    diar, several = transcript.diarization or Diarization(), transcript.speakers > 1
     turns = build_turns(transcript.words, diar.segments)
     cues = build_turns(transcript.words, diar.segments, max_chars=80, max_duration=6.0)
-    label = ENGINE_LABELS[transcript.engine]
+    vectors = {name: [round(v, 5) for v in vec] for name, vec in sorted(diar.vectors.items())}
     name = source.url if isinstance(source, YouTube) else source.path.name
     facts = {
         "speakers": transcript.speakers,
         "language": transcript.language,
-        "engine": f"{label} + fluidaudio-offline" if several else label,
+        "engine": f"{ENGINE} + fluidaudio-offline" if several else ENGINE,
         "generated": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     meta = {
@@ -91,17 +84,10 @@ def render(
     }
     manifest = {
         **meta,
-        "timings_s": {
-            "prep_s": round(media.prep_s, 1),
-            "asr_s": round(transcript.asr_s, 1),
-            "diar_s": None if diar.status == "skipped" else round(diar.elapsed_s, 1),
-            "total_s": round(time.perf_counter() - media.started, 1),
-        },
-        "asr_engine": transcript.engine,
         "words": len(transcript.words),
         "turns": len(turns),
-        "diarization": _diarization_info(diar),
-        **_speaker_embeddings(diar),
+        "diarization": _diarization_info(transcript.diarization),
+        **({"speaker_embeddings": vectors} if vectors else {}),
         **(details or {}),
     }
     duration = format_duration(media.duration)
@@ -114,18 +100,14 @@ def render(
     }
 
 
-def _diarization_info(diar: Diarization) -> dict[str, object]:
+def _diarization_info(diar: Diarization | None) -> dict[str, object]:
+    error = diar.error if diar else None
     return {
-        "requested": diar.requested,
-        "status": diar.status,
-        "fallback": "single-speaker" if diar.status == "failed" else None,
-        "error": diar.error,
+        "requested": diar is not None,
+        "status": "failed" if error else "success" if diar else "skipped",
+        "fallback": "single-speaker" if error else None,
+        "error": error,
     }
-
-
-def _speaker_embeddings(diar: Diarization) -> dict[str, object]:
-    rounded = {name: [round(v, 5) for v in vec] for name, vec in sorted(diar.vectors.items())}
-    return {"speaker_embeddings": rounded} if rounded else {}
 
 
 def _markdown(header: Mapping[str, object], turns: Sequence[Turn], *, several: bool) -> str:
@@ -174,34 +156,3 @@ def publish(out: OutDir, files: Mapping[str, str]) -> None:
             (folder / name).unlink(missing_ok=True)
         for name in files:
             os.replace(Path(tmp) / name, folder / name)
-
-
-def rename_speaker(folder: Path, old: str, new: str) -> dict[str, str]:
-    """Artifacts of a finished transcript with one speaker label replaced."""
-    with parsing(f"не удалось обновить расшифровку {folder}"):
-        files = {
-            path.name: path.read_text(encoding="utf-8")
-            for path in (folder / name for name in ARTIFACT_NAMES)
-            if path.is_file()
-        }
-        data: Any = json.loads(files["transcript.json"])
-        manifest: Any = json.loads(files["manifest.json"])
-        vectors = manifest["speaker_embeddings"]
-        if new in vectors or any(turn["speaker"] == new for turn in data["turns"]):
-            raise RunError(f"в {folder} уже есть спикер {new}")
-        for turn in data["turns"]:
-            if turn["speaker"] == old:
-                turn["speaker"] = new
-            if "overlap" in turn:
-                turn["overlap"] = [new if name == old else name for name in turn["overlap"]]
-        manifest["speaker_embeddings"] = {new if k == old else k: v for k, v in vectors.items()}
-    files["transcript.json"], files["manifest.json"] = _to_json(data), _to_json(manifest)
-    label = re.compile(rf"( · |\(\+|, ){re.escape(old)}(?= \(\+|, |\)|\])")
-    tag = re.compile(r"^\*\*\[[\d:]+ · .+?\]\*\* ", re.MULTILINE)
-    cue = re.compile(rf"( --> [^\n]+\n){re.escape(old)}: ")
-    for name, text in files.items():
-        if name.endswith(".md"):
-            files[name] = tag.sub(lambda m: label.sub(lambda n: n[1] + new, m[0]), text)
-        elif name.endswith((".srt", ".vtt")):
-            files[name] = cue.sub(lambda m: f"{m[1]}{new}: ", text)
-    return files
