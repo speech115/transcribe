@@ -51,6 +51,6 @@ jobs:
       - name: Verify installed runtime
         run: |
           transcribe --help
-          python -c 'import os; from transcribe.run import FLUID; assert FLUID.exists() and os.access(FLUID, os.X_OK), FLUID'
+          python -c 'import os; from transcribe.fluid import BINARY; assert BINARY.exists() and os.access(BINARY, os.X_OK), BINARY'
       - name: Run tests
         run: python -m pytest tests/ -q

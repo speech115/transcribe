@@ -4,226 +4,152 @@ import json
 import math
 import os
 import tempfile
-from collections.abc import Sequence
-from datetime import datetime, timezone
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import UTC, datetime
 from itertools import combinations
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple
 
-from . import RunError
+from . import RunError, parsing
 
-VoiceStore = dict[str, tuple[tuple[float, ...], int]]
+type Vector = tuple[float, ...]
 
 # The closest pair of different people among 18 enrolled voices scores 0.61, and one person
 # whose sound changed mid-call scored 0.73 against themselves.
 SAME_VOICE_MIN = 0.70
+KNOWN_VOICE_MIN = 0.68
 
 
-def default_voices_path() -> Path:
-    if env := os.environ.get("TRANSCRIBE_VOICES", "").strip():
-        return Path(env).expanduser()
-    return Path.home() / ".config/transcribe/voices.json"
+class Segment(NamedTuple):
+    start: float
+    end: float
+    speaker: str
+    quality: float = 1.0
+    embedding: Vector = ()
 
 
-def normalize_vec(vec: Sequence[float]) -> tuple[float, ...]:
-    if not vec or not all(math.isfinite(v) for v in vec):
-        return ()
-    norm = math.sqrt(sum(float(v) * float(v) for v in vec))
-    return tuple(float(v) / norm for v in vec) if norm > 0 else ()
+class Voice(NamedTuple):
+    vector: Vector
+    samples: int
 
 
-def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
-    if not a or len(a) != len(b):
-        return 0.0
-    na = math.sqrt(sum(float(x) * float(x) for x in a))
-    nb = math.sqrt(sum(float(y) * float(y) for y in b))
-    if na == 0.0 or nb == 0.0:
-        return 0.0
-    return sum(float(x) * float(y) for x, y in zip(a, b, strict=True)) / (na * nb)
+type VoiceStore = Mapping[str, Voice]
 
 
-def _valid_embedding(raw: object) -> tuple[float, ...]:
-    if not isinstance(raw, list):
-        return ()
-    vals = cast(list[object], raw)
-    if not vals or not all(isinstance(v, int | float) and math.isfinite(v) for v in vals):
-        return ()
-    return tuple(float(cast(int | float, v)) for v in vals)
+def normalize(vec: Iterable[float]) -> Vector:
+    """Unit vector, or () when there is no direction to keep."""
+    values = tuple(vec)
+    norm = math.hypot(*values)
+    return tuple(v / norm for v in values) if 0 < norm < math.inf else ()
 
 
-def _seg_weight(seg: dict[str, Any]) -> float:
-    try:
-        dur = float(seg["endTimeSeconds"]) - float(seg["startTimeSeconds"])
-        return max(dur, 0.1) if math.isfinite(dur) else 0.1
-    except (KeyError, TypeError, ValueError):
-        return 0.1
+def similarity(a: Vector, b: Vector) -> float:
+    return math.sumprod(a, b) if len(a) == len(b) else 0.0
 
 
-def extract_speaker_embeddings(
-    data: dict[str, Any], label_map: dict[str | int, str]
-) -> dict[str, tuple[float, ...]]:
-    raw_segs = data.get("segments")
-    if not isinstance(raw_segs, list):
-        return {}
+def speaker_vectors(segments: Iterable[Segment]) -> dict[str, Vector]:
+    """Mean voice of every speaker, weighted by segment length."""
     sums: dict[str, list[float]] = {}
-    weights: dict[str, float] = {}
-    for raw_seg in cast(list[object], raw_segs):
-        if not isinstance(raw_seg, dict):
-            continue
-        seg = cast(dict[str, Any], raw_seg)
-        spk_id = seg.get("speakerId")
-        label = label_map.get(spk_id) if isinstance(spk_id, str | int) else None
-        vec = _valid_embedding(seg.get("embedding"))
-        if label is None or not vec:
-            continue
-        w = _seg_weight(seg)
-        acc = sums.get(label)
-        if acc is None:
-            sums[label], weights[label] = [v * w for v in vec], w
-        elif len(acc) == len(vec):
-            for i, v in enumerate(vec):
-                acc[i] += v * w
-            weights[label] += w
-    return {
-        lbl: norm
-        for lbl, acc in sums.items()
-        if (norm := normalize_vec([v / weights[lbl] for v in acc]))
-    }
+    for seg in segments:
+        if seg.embedding:
+            weight = max(seg.end - seg.start, 0.1)
+            total = sums.get(seg.speaker, [0.0] * len(seg.embedding))
+            pairs = zip(total, seg.embedding, strict=True)
+            sums[seg.speaker] = [acc + weight * v for acc, v in pairs]
+    return {speaker: vec for speaker, total in sums.items() if (vec := normalize(total))}
 
 
-def merge_same_voice(data: dict[str, Any]) -> dict[str, Any]:
+def merge_same_voice(segments: Sequence[Segment]) -> Sequence[Segment]:
     """Join speakers whose voices are too alike to be two people.
 
     The engine splits one person in two when their sound changes mid-call, for example
     after they move away from the microphone.
     """
-    while True:
-        raw_segs = data.get("segments")
-        if not isinstance(raw_segs, list):
-            return data
-        segs = [
-            cast(dict[str, Any], s) for s in cast(list[object], raw_segs) if isinstance(s, dict)
-        ]
-        voices = extract_speaker_embeddings(
-            data, {s["speakerId"]: str(s["speakerId"]) for s in segs if "speakerId" in s}
-        )
-        score, keep, drop = max(
-            ((cosine_similarity(voices[a], voices[b]), a, b) for a, b in combinations(voices, 2)),
-            default=(0.0, "", ""),
-        )
-        if score < SAME_VOICE_MIN:
-            return data
-        joined = [{**s, "speakerId": keep} if str(s.get("speakerId")) == drop else s for s in segs]
-        data = {**data, "segments": joined}
+    vectors = speaker_vectors(segments)
+    score, keep, drop = max(
+        ((similarity(vectors[a], vectors[b]), a, b) for a, b in combinations(vectors, 2)),
+        default=(0.0, "", ""),
+    )
+    if score < SAME_VOICE_MIN:
+        return segments
+    return merge_same_voice(
+        [seg._replace(speaker=keep) if seg.speaker == drop else seg for seg in segments]
+    )
 
 
-def _parse_voice_entry(item: object) -> tuple[tuple[float, ...], int]:
-    if not isinstance(item, dict):
-        raise ValueError("ожидался объект записи голоса")
-    rec = cast(dict[str, Any], item)
-    vec = normalize_vec(_valid_embedding(rec.get("embedding")))
-    samples = rec.get("samples", 1)
-    if not vec or not isinstance(samples, int) or isinstance(samples, bool) or samples < 1:
-        raise ValueError("некорректный вектор или число сэмплов")
-    return vec, samples
+def match_speakers(vectors: Mapping[str, Vector], store: VoiceStore) -> dict[str, str]:
+    """One-to-one speaker names, the closest pairs first."""
+    scored = (
+        (similarity(vec, voice.vector), speaker, name)
+        for speaker, vec in vectors.items()
+        for name, voice in store.items()
+    )
+    names: dict[str, str] = {}
+    for score, speaker, name in sorted(scored, reverse=True):
+        if score >= KNOWN_VOICE_MIN and speaker not in names and name not in names.values():
+            names[speaker] = name
+    return names
 
 
-def load_voice_store(path: Path) -> VoiceStore:
+def voices_path() -> Path:
+    default = "~/.config/transcribe/voices.json"
+    return Path(os.environ.get("TRANSCRIBE_VOICES", "").strip() or default).expanduser()
+
+
+def _parse_voice(name: str, item: Any) -> Voice:
+    voice = Voice(normalize(item["embedding"]), int(item.get("samples", 1)))
+    if not name.strip() or not voice.vector or voice.samples < 1:
+        raise ValueError(f"некорректная запись голоса {name!r}")
+    return voice
+
+
+def load_voices(path: Path) -> dict[str, Voice]:
     if not path.is_file():
         return {}
-    try:
-        raw: object = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise ValueError("корневой JSON должен быть объектом")
-        voices = cast(dict[str, Any], raw).get("voices")
-        if not isinstance(voices, dict):
-            raise ValueError("отсутствует словарь voices")
-        store: VoiceStore = {}
-        for name, item in cast(dict[object, object], voices).items():
-            if not isinstance(name, str) or not name.strip():
-                raise ValueError("некорректное имя голоса")
-            store[name.strip()] = _parse_voice_entry(item)
-        return store
-    except (OSError, UnicodeError, ValueError) as exc:
-        raise RunError(f"некорректный файл голосов {path}: {exc}") from exc
+    with parsing(f"некорректный файл голосов {path}"):
+        data: Any = json.loads(path.read_text(encoding="utf-8"))
+        return {name.strip(): _parse_voice(name, item) for name, item in data["voices"].items()}
 
 
-def save_voice_store(path: Path, store: VoiceStore) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    payload = {
-        "version": 1,
-        "voices": {
-            name: {
-                "embedding": [round(v, 6) for v in vec],
-                "samples": samples,
-                "updated": now,
-            }
-            for name, (vec, samples) in sorted(store.items())
-        },
+def _save_voices(path: Path, store: VoiceStore) -> None:
+    updated = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    voices = {
+        name: {
+            "embedding": [round(v, 6) for v in voice.vector],
+            "samples": voice.samples,
+            "updated": updated,
+        }
+        for name, voice in sorted(store.items())
     }
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", prefix=".voices-", dir=path.parent, delete=False
-    ) as tmp:
-        tmp_path = Path(tmp.name)
-        try:
-            json.dump(payload, tmp, ensure_ascii=False, indent=2)
-            tmp.write("\n")
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
-    os.replace(tmp_path, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".voices-", dir=path.parent) as tmp:
+        staged = Path(tmp) / path.name
+        text = json.dumps({"version": 1, "voices": voices}, ensure_ascii=False, indent=2)
+        staged.write_text(text + "\n", encoding="utf-8")
+        staged.chmod(0o600)
+        os.replace(staged, path)
 
 
-def match_speakers(
-    centroids: dict[str, tuple[float, ...]],
-    store: VoiceStore,
-    threshold: float = 0.68,
-) -> dict[str, str]:
-    pairs = sorted(
-        (
-            (cosine_similarity(vec, ref), spk, name)
-            for spk, vec in centroids.items()
-            for name, (ref, _) in store.items()
-        ),
-        reverse=True,
-    )
-    matched: dict[str, str] = {}
-    used_names: set[str] = set()
-    for score, spk, name in pairs:
-        if score < threshold:
-            break
-        if spk not in matched and name not in used_names:
-            matched[spk] = name
-            used_names.add(name)
-    return matched
-
-
-def upsert_voice(path: Path, name: str, embedding: Sequence[float]) -> int:
-    clean = name.strip()
-    if not clean:
-        raise RunError("имя голоса не может быть пустым")
-    vec = normalize_vec(embedding)
-    if not vec:
-        raise RunError("пустой или некорректный вектор голоса")
-    store = load_voice_store(path)
-    if clean in store and len(store[clean][0]) == len(vec):
-        prev, n = store[clean]
-        merged = normalize_vec([(a * n + b) / (n + 1) for a, b in zip(prev, vec, strict=True)])
-        samples = n + 1
-        store[clean] = (merged or vec, samples)
+def add_voice(path: Path, name: str, vector: Iterable[float]) -> int:
+    """Average a new sample into the named voice; returns how many samples it has now."""
+    name, vec = name.strip(), normalize(vector)
+    if not name or not vec:
+        raise RunError("пустое имя или некорректный вектор голоса")
+    store = load_voices(path)
+    old = store.get(name)
+    if old and len(old.vector) == len(vec):
+        pairs = zip(old.vector, vec, strict=True)
+        mean = normalize(a * old.samples + b for a, b in pairs)
+        voice = Voice(mean or vec, old.samples + 1)
     else:
-        samples = 1
-        store[clean] = (vec, samples)
-    save_voice_store(path, store)
-    return samples
+        voice = Voice(vec, 1)
+    _save_voices(path, {**store, name: voice})
+    return voice.samples
 
 
-def remove_voice(path: Path, name: str) -> bool:
-    clean = name.strip()
-    store = load_voice_store(path)
-    if clean not in store:
-        return False
-    del store[clean]
-    save_voice_store(path, store)
-    return True
+def remove_voice(path: Path, name: str) -> None:
+    store = load_voices(path)
+    if name.strip() not in store:
+        raise RunError(f"голос не найден: {name}")
+    del store[name.strip()]
+    _save_voices(path, store)
