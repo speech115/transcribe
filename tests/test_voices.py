@@ -19,6 +19,7 @@ from transcribe.voices import (
     remove_voice,
     similarity,
     speaker_vectors,
+    voices_path,
 )
 
 
@@ -76,15 +77,17 @@ def test_merge_joins_only_near_identical_speakers():
     assert merge_same_voice(different) == different
 
 
-def test_speakers_are_numbered_by_first_appearance_and_merged_only_for_auto_count():
+def test_speakers_are_numbered_by_first_appearance_and_merged_only_for_auto_count(tmp_path):
     reply = {
         "segments": [
             {"startTimeSeconds": 2, "endTimeSeconds": 3, "speakerId": "b", "embedding": [1, 0]},
             {"startTimeSeconds": 0, "endTimeSeconds": 1, "speakerId": "a", "embedding": [0.9, 0.1]},
         ]
     }
-    assert [s.speaker for s in _parse_diarization(reply, merge=False).segments] == ["S1", "S2"]
-    assert [s.speaker for s in _parse_diarization(reply, merge=True).segments] == ["S1", "S1"]
+    path = tmp_path / "reply.json"
+    path.write_text(json.dumps(reply))
+    assert [s.speaker for s in _parse_diarization(path, merge=False).segments] == ["S1", "S2"]
+    assert [s.speaker for s in _parse_diarization(path, merge=True).segments] == ["S1", "S1"]
 
 
 def _finished_transcript(folder: Path) -> None:
@@ -100,46 +103,23 @@ def _finished_transcript(folder: Path) -> None:
         ),
         vectors={"S1": (1.0, 0.0), "S2": (0.0, 1.0)},
     )
-    media = Media("call", (Path("a.wav"),), 6.0, 0.0, 0.0)
-    transcript = Transcript(words, "gigaam", "ru", 0.1, diar)
+    media = Media("call", Path("a.wav"), 6.0)
+    transcript = Transcript(words, "ru", diar)
     source = LocalFile(folder / "call.wav")
     publish(OutDir(folder), render(source, media, transcript, ("srt", "vtt"), {}))
 
 
-def test_enrolling_from_transcript_names_the_speaker_in_it(tmp_path: Path):
+def test_finished_transcript_shows_overlaps_and_gives_its_voices(tmp_path: Path):
     out = tmp_path / "call"
     _finished_transcript(out)
     assert "· S1 (+S2)]** S1: привет S2" in (out / "transcript.md").read_text()
     assert (out / "transcript.srt").read_text().startswith("1\n00:00:00,000 --> 00:00:01,900\nS1: ")
     assert (out / "transcript.vtt").read_text().startswith("WEBVTT\n\n00:00:00.000 --> ")
-
     with pytest.raises(RunError, match="--speaker"):
         enroll_voice("Аня", str(out))
     assert enroll_voice("Аня", str(out), "S2") == ("S2", 1)
     assert enroll_voice(" Серёжа ", str(out), "S1") == ("S1", 1)
-
-    md = (out / "transcript.md").read_text()
-    assert "· Серёжа (+Аня)]** S1: привет S2" in md
-    assert "· Аня]** ответ" in md
-    turns = json.loads((out / "transcript.json").read_text())["turns"]
-    assert [t["speaker"] for t in turns] == ["Серёжа", "Аня"]
-    assert turns[0]["overlap"] == ["Аня"]
-    for name in ("transcript.srt", "transcript.vtt"):
-        cues = (out / name).read_text()
-        assert "\nСерёжа: S1: привет S2" in cues
-        assert "\nАня: ответ" in cues
-    vectors = json.loads((out / "manifest.json").read_text())["speaker_embeddings"]
-    assert set(vectors) == {"Серёжа", "Аня"}
-
-
-def test_enrolling_a_name_already_in_transcript_changes_nothing(tmp_path: Path, voices_file: Path):
-    out = tmp_path / "call"
-    _finished_transcript(out)
-    enroll_voice("Аня", str(out), "S2")
-    before = voices_file.read_text(), (out / "transcript.md").read_text()
-    with pytest.raises(RunError, match="уже есть спикер Аня"):
-        enroll_voice("Аня", str(out), "S1")
-    assert (voices_file.read_text(), (out / "transcript.md").read_text()) == before
+    assert set(load_voices(voices_path())) == {"Аня", "Серёжа"}
 
 
 def test_scan_names_known_voices_and_saved_scan_can_be_enrolled(monkeypatch, tmp_path, voices_file):

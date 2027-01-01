@@ -22,9 +22,6 @@ transcribe = "transcribe.cli:main"
 where = ["src"]
 
 [tool.setuptools.data-files]
-"share/transcribe/skills/transcribe" = ["skills/transcribe/SKILL.md"]
-"share/transcribe/skills/transcribe/agents" = ["skills/transcribe/agents/openai.yaml"]
-"share/transcribe/skills/transcribe/assets" = ["skills/transcribe/assets/transcribe-small.svg", "skills/transcribe/assets/transcribe.png"]
 "share/transcribe/vendor" = ["vendor/fluidaudiocli"]
 
 [tool.pytest.ini_options]

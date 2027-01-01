@@ -5,7 +5,6 @@ import math
 import os
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import UTC, datetime
 from itertools import combinations
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -112,13 +111,8 @@ def load_voices(path: Path) -> dict[str, Voice]:
 
 
 def _save_voices(path: Path, store: VoiceStore) -> None:
-    updated = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     voices = {
-        name: {
-            "embedding": [round(v, 6) for v in voice.vector],
-            "samples": voice.samples,
-            "updated": updated,
-        }
+        name: {"embedding": [round(v, 6) for v in voice.vector], "samples": voice.samples}
         for name, voice in sorted(store.items())
     }
     path.parent.mkdir(parents=True, exist_ok=True)
