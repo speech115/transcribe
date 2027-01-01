@@ -20,14 +20,14 @@ _AI_CONTEXT_RE = re.compile(
 )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class VocabEntry:
     canonical: str
     aliases: tuple[str, ...] = ()
     context_aliases: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _Token:
     word: Word
     before: str

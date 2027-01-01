@@ -10,17 +10,17 @@ from pathlib import Path
 from typing import IO
 from urllib.parse import urlsplit
 
-from . import RunError
+from . import RunError, parsing
 
 RATE = 16000
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class LocalFile:
     path: Path
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class YouTube:
     url: str
 
@@ -28,7 +28,7 @@ class YouTube:
 type Source = LocalFile | YouTube
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class Media:
     title: str
     audio: Path
@@ -105,7 +105,7 @@ def prepare(source: Source, workdir: Path) -> Media:
 def _download(url: str, workdir: Path) -> tuple[Path, str]:
     cmd = ["yt-dlp", "--no-playlist", "--no-simulate", "--print", "after_move:%(title)s"]
     out = run_cmd([*cmd, "-f", "bestaudio", "-o", workdir / "yt_audio.%(ext)s", url])
-    files = list(workdir.glob("yt_audio.*"))
-    if not files:
-        raise RunError("yt-dlp не скачал аудио")
-    return files[0], (out.strip().splitlines() or ["youtube"])[-1].strip()
+    with parsing("yt-dlp"):
+        (path,) = workdir.glob("yt_audio.*")
+        *_, title = out.strip().splitlines()
+    return path, title

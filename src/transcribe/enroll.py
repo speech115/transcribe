@@ -9,13 +9,13 @@ from typing import Any
 
 from . import RunError, parsing
 from .fluid import Diarization, SpeakerCount, diarize
-from .media import LocalFile, prepare
+from .media import parse_source, prepare
 from .voices import Segment, add_voice, load_voices, match_speakers, normalize, voices_path
 
 
 def _diarize_media(path: Path, speakers: SpeakerCount) -> Diarization:
-    with tempfile.TemporaryDirectory(prefix="transcribe-voice-") as tmp:
-        media = prepare(LocalFile(path.resolve()), Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        media = prepare(parse_source(str(path)), Path(tmp))
         return diarize(media.audio, speakers, {})
 
 
@@ -36,8 +36,6 @@ def scan_voices(source: str) -> dict[str, object]:
     `enroll_voice` accepts the saved scan as a source.
     """
     path = Path(source).expanduser()
-    if not path.is_file():
-        raise RunError(f"источник не найден: {source}")
     try:
         diar = _load_scan(path) if path.suffix.lower() == ".json" else _diarize_media(path, "auto")
     except RunError as exc:
@@ -64,8 +62,6 @@ def enroll_voice(name: str, source: str, speaker: str | None = None) -> tuple[st
     path = Path(source).expanduser()
     if path.is_dir():
         path /= "manifest.json"
-    if not path.is_file():
-        raise RunError(f"источник не найден: {path}")
     is_saved = path.suffix.lower() == ".json"
     diar = _load_scan(path) if is_saved else _diarize_media(path, "auto" if speaker else 1)
     labels = [speaker] if speaker else list(diar.vectors)

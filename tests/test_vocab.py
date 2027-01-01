@@ -7,6 +7,7 @@ VOCAB = """
 # Закомментировано = дом
 GBrain = джи брейн, жбрейн
 GBrain = ещё алиас
+Ji = джи
 Antigravity
 Notion
 тайминги

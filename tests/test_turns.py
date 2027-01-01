@@ -1,5 +1,6 @@
 from random import Random
 
+import pytest
 from conftest import words
 
 from transcribe import turns
@@ -55,3 +56,18 @@ def test_cues_respect_limits_but_a_long_word_stays_whole():
     long_word = words((10.0, 18.5, "w" * 95))
     (cue,) = build_turns(long_word, [Segment(10.0, 18.5, "S1")], max_chars=80, max_duration=6.0)
     assert cue == {"speaker": "S1", **long_word[0]}
+
+
+def test_long_pause_starts_a_new_turn():
+    spoken = words((0.0, 1.0, "раз"), (2.5, 3.0, "два"), (4.6, 5.0, "три"))
+    assert [t["text"] for t in build_turns(spoken, [Segment(0, 5, "S1")])] == ["раз два", "три"]
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "marked"),
+    [(1.6, 3.0, True), (1.7, 2.2, True), (1.7, 3.0, False), (1, 1.2, False)],
+)
+def test_only_noticeable_talk_over_is_marked(start, end, marked):
+    diar = [Segment(0.0, 2.0, "S1", 1.0), Segment(start, end, "S2", 0.5)]
+    (turn,) = build_turns(words((0.0, 2.0, "говорю")), diar)
+    assert turn.get("overlap") == (["S2"] if marked else None)

@@ -28,13 +28,13 @@ ARTIFACT_NAMES = (
 )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class OutDir:
     path: Path
     overwrite: bool = False
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class Transcript:
     words: tuple[Word, ...]
     language: str
@@ -61,9 +61,9 @@ def render(
     media: Media,
     transcript: Transcript,
     formats: Sequence[SubtitleFormat] = (),
-    details: Mapping[str, object] | None = None,
+    vocab_terms: int = 0,
 ) -> dict[str, str]:
-    """Contents by file name. `details` go to the manifest as they are."""
+    """Contents by file name."""
     diar, several = transcript.diarization or Diarization(), transcript.speakers > 1
     turns = build_turns(transcript.words, diar.segments)
     cues = build_turns(transcript.words, diar.segments, max_chars=80, max_duration=6.0)
@@ -88,7 +88,7 @@ def render(
         "turns": len(turns),
         "diarization": _diarization_info(transcript.diarization),
         **({"speaker_embeddings": vectors} if vectors else {}),
-        **(details or {}),
+        **({"vocab_terms": vocab_terms} if vocab_terms else {}),
     }
     duration = format_duration(media.duration)
     header = {"source": json.dumps(name, ensure_ascii=False), "duration": duration, **facts}
@@ -115,7 +115,7 @@ def _markdown(header: Mapping[str, object], turns: Sequence[Turn], *, several: b
     paragraphs = ["\n".join(lines)]
     for turn in turns:
         who = f" · {turn['speaker']}" if several and turn["speaker"] else ""
-        over = f" (+{', '.join(turn.get('overlap', ()))})" if who and "overlap" in turn else ""
+        over = f" (+{', '.join(turn['overlap'])})" if who and "overlap" in turn else ""
         paragraphs.append(f"**[{format_duration(turn['start'])}{who}{over}]** {turn['text']}")
     return "\n\n".join(paragraphs).rstrip() + "\n"
 
@@ -138,16 +138,11 @@ def check_output(out: OutDir) -> None:
     folder = out.path
     if folder.exists() and not folder.is_dir():
         raise RunError(f"output is not a directory: {folder}")
-    for path in (folder / name for name in ARTIFACT_NAMES):
-        if path.is_dir() and not path.is_symlink():
-            raise RunError(f"expected an artifact file, found directory: {path}")
-        if not out.overwrite and os.path.lexists(path):
-            raise RunError("output already exists; use --overwrite")
+    if not out.overwrite and any(os.path.lexists(folder / name) for name in ARTIFACT_NAMES):
+        raise RunError("output already exists; use --overwrite")
 
 
-def publish(out: OutDir, files: Mapping[str, str]) -> None:
-    check_output(out)
-    folder = out.path
+def publish(folder: Path, files: Mapping[str, str]) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".transcribe-", dir=folder) as tmp:
         for name, text in files.items():

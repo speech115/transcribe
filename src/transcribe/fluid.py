@@ -25,7 +25,7 @@ type SpeakerCount = Literal["auto"] | int
 type Speakers = Literal["off"] | SpeakerCount
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class Diarization:
     segments: tuple[Segment, ...] = ()
     vectors: Mapping[str, Vector] = field(default_factory=dict[str, Vector])
@@ -58,7 +58,7 @@ def diarizing(
     GigaAM runs on the Metal GPU, so the diarizer stays on the Neural Engine.
     """
     count = [] if speakers == "auto" else ["--num-speakers", str(speakers)]
-    with tempfile.TemporaryDirectory(prefix="engine_") as tmp:
+    with tempfile.TemporaryDirectory() as tmp:
         reply = Path(tmp) / "reply.json"
         flags = ["--mode", "offline", "--compute-units", "ane", *count, "--output", reply]
         with spawn([BINARY, "process", wav, *flags]) as wait:
@@ -81,7 +81,7 @@ def _parse_segment(raw: Any) -> Segment:
     if not 0 <= start <= end < math.inf:
         raise ValueError(f"некорректный таймкод {start}–{end}")
     embedding = tuple(float(v) for v in raw.get("embedding") or ())
-    quality = float(raw.get("qualityScore", 1.0))
+    quality = float(raw["qualityScore"])
     return Segment(start, end, str(raw["speakerId"]), quality, embedding)
 
 

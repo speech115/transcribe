@@ -21,8 +21,8 @@ while not other.exists():
 if Path(sys.argv[2]).stem == "asr-error":
     sys.exit("ASR failed") if stage == "gigaam" else time.sleep(30)
 if stage == "process":
-    spans = [(0, 0.5, "alice"), (0.5, 1, "bob")]
-    keys = "startTimeSeconds", "endTimeSeconds", "speakerId"
+    spans = [(0, 0.5, "alice", 1), (0.5, 1, "bob", 1)]
+    keys = "startTimeSeconds", "endTimeSeconds", "speakerId", "qualityScore"
     Path(sys.argv[-1]).write_text(json.dumps({"segments": [dict(zip(keys, s)) for s in spans]}))
 """
 
