@@ -93,7 +93,7 @@ def score(ref: Sequence[dict[str, Any]], hyp: Sequence[dict[str, Any]]) -> dict[
 
 def transcribe(binary: str, clip: Path, args: Sequence[str]) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="transcribe-eval-") as tmp:
-        cmd = [binary, str(clip), "--no-voices", *args, "--out", tmp]
+        cmd = [binary, str(clip), *args, "--out", tmp]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode:
             raise SystemExit(f"{clip.parent.name}: {proc.stderr.strip()}")

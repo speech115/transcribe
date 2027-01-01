@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from transcribe.artifacts import ARTIFACT_NAMES
+from transcribe.run import ARTIFACT_NAMES
 
 ROOT = Path(__file__).resolve().parents[1]
 MEDIA = set(".wav .m4a .mp3 .mp4 .mkv .webm .ogg .flac .mov .aac .opus".split())

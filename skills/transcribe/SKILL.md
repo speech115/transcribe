@@ -1,6 +1,6 @@
 ---
 name: transcribe
-description: "Transcribe local audio/video files and YouTube URLs offline with GigaAM MLX (Russian, English and 20 more languages) and FluidAudio (offline VBx diarization), with SRT/VTT subtitles. Use for requests to transcribe, расшифровать, сделать транскрибацию или субтитры, or find out who said what in a call, interview, podcast, lecture or video. Not for media that already has a finished transcript (process that transcript instead) or for Even Conversate recordings (use conversate-sync)."
+description: "Transcribe local audio/video files and YouTube URLs offline with GigaAM MLX (Russian, English and 20 more languages) and FluidAudio (offline VBx diarization), with SRT subtitles. Use for requests to transcribe, расшифровать, сделать транскрибацию или субтитры, or find out who said what in a call, interview, podcast, lecture or video. Not for media that already has a finished transcript (process that transcript instead) or for Even Conversate recordings (use conversate-sync)."
 ---
 
 # Transcribe
@@ -29,9 +29,9 @@ set `PYTHONPATH`, or call `python -m transcribe`. If missing, reinstall with
 health with `transcribe doctor`.
 
 Language and speaker count are automatic; run `transcribe --help` for
-flags (`--speakers 3`, `--vocab PATH`).
+flags (`--speakers 3`, `--srt`).
 Enroll/manage speaker voiceprints (`~/.config/transcribe/voices.json`) with
-`transcribe voice add|list|scan|remove` (`scan` prints who speaks in a recording as JSON). `transcribe voice add NAME <transcript-dir> --speaker S1`
+`transcribe voice add|scan` (`scan` prints who speaks in a recording as JSON). `transcribe voice add NAME <transcript-dir> --speaker S1`
 saves the voice, and later calls get the name automatically; the finished transcript keeps `S1`. Enroll a voice only when the user confirms who it is.
 Domain aliases live in `~/.config/transcribe/vocab.txt`; an alias ending in `?` (`Codex = кодекс?`)
 is applied only when AI words occur within 30 words.
@@ -49,8 +49,8 @@ HuggingFace loading can fail inside a restricted sandbox otherwise:
 
 ## Results
 
-Read `manifest.json` before reporting metrics. If `diarization.status` is
-`failed`, include `diarization.error` and tell the user the transcript has no speaker
+Read `manifest.json` before reporting metrics. If `diarization_error` is
+not null, include it and tell the user the transcript has no speaker
 labels. Read `transcript.md` only for follow-up work with the text.
 
 ## Privacy and engines

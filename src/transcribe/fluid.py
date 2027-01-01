@@ -1,97 +1,111 @@
-"""FluidAudio: who speaks when (diarization)."""
-
-from __future__ import annotations
+"""FluidAudio: who speaks when (diarization), and saving a speaker under a name."""
 
 import json
-import math
-import re
 import sys
 import tempfile
-from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, NamedTuple
 
 from . import RunError, parsing
-from .media import spawn
-from .voices import Segment, Vector, VoiceStore, match_speakers, merge_same_voice, speaker_vectors
+from .media import prepare, run_cmd
+from .voices import (
+    Segment,
+    Vector,
+    Voice,
+    add_voice,
+    load_voices,
+    match_speakers,
+    merge_same_voice,
+    normalize,
+    speaker_vectors,
+)
 
 _IN_REPO = Path(__file__).resolve().parents[2] / "vendor/fluidaudiocli"
 _INSTALLED = Path(sys.prefix) / "share/transcribe/vendor/fluidaudiocli"
 BINARY = _IN_REPO if _IN_REPO.exists() else _INSTALLED
 
-type SpeakerCount = Literal["auto"] | int
-type Speakers = Literal["off"] | SpeakerCount
+
+class Diarization(NamedTuple):
+    segments: Sequence[Segment]
+    vectors: Mapping[str, Vector]
 
 
-@dataclass(frozen=True)
-class Diarization:
-    segments: tuple[Segment, ...] = ()
-    vectors: Mapping[str, Vector] = field(default_factory=dict[str, Vector])
-    error: str | None = None
-
-    def renamed(self, names: Mapping[str, str]) -> Diarization:
-        return replace(
-            self,
-            segments=tuple(
-                seg._replace(speaker=names.get(seg.speaker, seg.speaker)) for seg in self.segments
-            ),
-            vectors={names.get(label, label): vec for label, vec in self.vectors.items()},
-        )
-
-
-def parse_speakers(value: str) -> Speakers:
-    if value in ("off", "auto"):
-        return value
-    if not re.fullmatch(r"[1-9]\d{0,8}", value, re.ASCII):
-        raise RunError("--speakers: укажите auto, off или число")
-    return int(value)
-
-
-@contextmanager
-def diarizing(
-    wav: Path, speakers: SpeakerCount, voices: VoiceStore
-) -> Generator[Callable[[], Diarization]]:
-    """Diarize in the background; the yielded function waits for the outcome.
-
-    GigaAM runs on the Metal GPU, so the diarizer stays on the Neural Engine.
-    """
-    count = [] if speakers == "auto" else ["--num-speakers", str(speakers)]
+def diarize(wav: Path, speakers: str, voices: Mapping[str, Voice]) -> Diarization:
+    """GigaAM runs on the Metal GPU meanwhile, so the diarizer stays on the Neural Engine."""
+    count = [] if speakers == "auto" else ["--num-speakers", speakers]
     with tempfile.TemporaryDirectory() as tmp:
         reply = Path(tmp) / "reply.json"
         flags = ["--mode", "offline", "--compute-units", "ane", *count, "--output", reply]
-        with spawn([BINARY, "process", wav, *flags]) as wait:
-
-            def finish() -> Diarization:
-                wait()
-                diar = _parse_diarization(reply, merge=speakers == "auto")
-                return diar.renamed(match_speakers(diar.vectors, voices))
-
-            yield finish
-
-
-def diarize(wav: Path, speakers: SpeakerCount, voices: VoiceStore) -> Diarization:
-    with diarizing(wav, speakers, voices) as finish:
-        return finish()
+        try:
+            run_cmd([BINARY, "process", wav, *flags])
+        except RunError as exc:
+            if "noSpeechDetected" in str(exc):
+                return Diarization((), {})
+            raise
+        with parsing("некорректные segments"):
+            raw: Any = json.loads(reply.read_text(encoding="utf-8"))
+            segments: Sequence[Segment] = sorted(_parse_segment(item) for item in raw["segments"])
+            if speakers == "auto":
+                segments = merge_same_voice(segments)
+            vectors = speaker_vectors(segments)
+    found = dict.fromkeys(seg.speaker for seg in segments)
+    names = {speaker: f"S{i}" for i, speaker in enumerate(found, 1)}
+    names |= match_speakers(vectors, voices)
+    return Diarization(
+        [seg._replace(speaker=names[seg.speaker]) for seg in segments],
+        {names[speaker]: vec for speaker, vec in vectors.items()},
+    )
 
 
 def _parse_segment(raw: Any) -> Segment:
     start, end = float(raw["startTimeSeconds"]), float(raw["endTimeSeconds"])
-    if not 0 <= start <= end < math.inf:
-        raise ValueError(f"некорректный таймкод {start}–{end}")
-    embedding = tuple(float(v) for v in raw.get("embedding") or ())
-    quality = float(raw["qualityScore"])
-    return Segment(start, end, str(raw["speakerId"]), quality, embedding)
+    embedding = tuple(float(v) for v in raw["embedding"])
+    return Segment(start, end, str(raw["speakerId"]), embedding)
 
 
-def _parse_diarization(reply: Path, *, merge: bool) -> Diarization:
-    with parsing("некорректные segments"):
-        data = json.loads(reply.read_text(encoding="utf-8"))
-        found = [_parse_segment(raw) for raw in data["segments"]]
-        segments = merge_same_voice(found) if merge else found
-        vectors = speaker_vectors(segments)
-    ordered = sorted(segments, key=lambda seg: seg.start)
-    speakers = dict.fromkeys(seg.speaker for seg in ordered)
-    names = {speaker: f"S{i}" for i, speaker in enumerate(speakers, 1)}
-    return Diarization(segments=tuple(ordered), vectors=vectors).renamed(names)
+def _load(source: str) -> Diarization:
+    """Speakers of a recording, or of its saved scan or transcript folder."""
+    path = Path(source).expanduser()
+    path = path / "manifest.json" if path.is_dir() else path
+    if path.suffix.lower() != ".json":
+        with tempfile.TemporaryDirectory() as tmp:
+            return diarize(prepare(source, Path(tmp)).audio, "auto", {})
+    with parsing(f"нет speaker_embeddings в {path}"):
+        saved: Any = json.loads(path.read_text(encoding="utf-8"))
+        segments = [
+            Segment(float(a), float(b), str(who)) for a, b, who in saved.get("segments", ())
+        ]
+        vectors = {name: normalize(vec) for name, vec in saved["speaker_embeddings"].items()}
+        return Diarization(segments, vectors)
+
+
+def scan_voices(source: str) -> dict[str, object]:
+    """Who speaks in a recording, without transcribing it.
+
+    A saved scan (.json) is matched against the current voices again, without the audio.
+    """
+    segments, vectors = _load(source)
+    if vectors and not segments:
+        raise RunError(f"в {source} нет segments: сканируйте саму запись")
+    seconds = Counter[str]()
+    for seg in segments:
+        seconds[seg.speaker] += seg.end - seg.start  # pyright: ignore[reportArgumentType]
+    store = load_voices()
+    names = match_speakers(vectors, store)
+    return {
+        "speakers": {k: {"name": names.get(k), "seconds": round(v, 1)} for k, v in seconds.items()},
+        "segments": [[round(s.start, 2), round(s.end, 2), s.speaker] for s in segments],
+        "speaker_embeddings": {k: [round(x, 5) for x in v] for k, v in vectors.items()},
+        "known_voices": sorted(store),
+    }
+
+
+def enroll_voice(name: str, source: str, speaker: str | None = None) -> tuple[str, int]:
+    """Save a voice from a transcript folder, a scan or a recording; returns (label, samples)."""
+    vectors = _load(source).vectors
+    label = speaker or (next(iter(vectors)) if len(vectors) == 1 else "")
+    if label not in vectors:
+        raise RunError(f"укажите --speaker, один из: {', '.join(vectors) or 'голосов нет'}")
+    return label, add_voice(name.strip(), vectors[label])

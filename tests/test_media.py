@@ -5,44 +5,36 @@ from array import array
 import pytest
 
 from transcribe import RunError, media
-from transcribe.media import LocalFile, parse_source, prepare
+from transcribe.media import prepare
 
 
-@pytest.mark.parametrize(
-    ("url", "error"),
-    [
-        ("https://example.org/youtube.com", "YouTube"),
-        ("https://youtube.com.example.org/watch", "YouTube"),
-        ("ftp://youtu.be/id", "YouTube"),
-        ("https://www.youtube.com/playlist?list=PL1", "плейлисты"),
-        ("missing.wav", "файл не найден"),
-    ],
-)
-def test_bad_sources_are_rejected(url, error):
-    with pytest.raises(RunError, match=error):
-        parse_source(url)
-
-
-def test_youtube_audio_is_downloaded_without_its_playlist(monkeypatch, tmp_path, write_wav):
+def test_linked_audio_is_downloaded_without_its_playlist(monkeypatch, tmp_path, write_wav):
     ready, cmds = write_wav("ready.wav"), []
 
     def fake_run(cmd):
         cmds.append(cmd)
-        shutil.copy(ready, tmp_path / "yt_audio.webm" if cmd[0] == "yt-dlp" else cmd[-1])
-        return "A real title\n"
+        if cmd[0] == "yt-dlp":
+            return f"{tmp_path}/A real title.webm\n"
+        shutil.copy(ready, cmd[-1])
+        return ""
 
     monkeypatch.setattr(media, "run_cmd", fake_run)
-    result = prepare(parse_source("https://youtu.be/id?list=PL1"), tmp_path)
+    result = prepare("https://youtu.be/id?list=PL1", tmp_path)
     assert (result.title, result.duration) == ("A real title", 1.0)
-    assert "--no-playlist" in cmds[0] and cmds[0][-1] == "https://youtu.be/id?list=PL1"
+    download, convert = cmds
+    assert "--no-playlist" in download and download[-2:] == ["--", "https://youtu.be/id?list=PL1"]
+    assert download[download.index("--playlist-items") + 1] == "1"
+    assert tmp_path / "A real title.webm" in convert
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
 def test_stereo_is_mixed_down_to_mono(write_wav, tmp_path):
-    source = LocalFile(write_wav("call.wav", [8000] * 48000, [0] * 48000, rate=48000))
-    with wave.open(str(prepare(source, tmp_path).audio), "rb") as wf:
+    source = write_wav("call.wav", [8000] * 48000, [0] * 48000, rate=48000)
+    with wave.open(str(prepare(str(source), tmp_path).audio), "rb") as wf:
         assert wf.getparams()[:4] == (1, 2, 16000, 16000)
         assert array("h", wf.readframes(16000))[8000] == pytest.approx(4000, abs=5)
+    with pytest.raises(RunError, match=r"missing\.wav"):
+        prepare("missing.wav", tmp_path)
 
 
 def test_missing_program_and_failed_command_are_run_errors():
