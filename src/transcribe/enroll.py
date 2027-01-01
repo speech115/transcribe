@@ -44,6 +44,8 @@ def scan_voices(source: str) -> dict[str, object]:
         if "noSpeechDetected" not in str(exc):
             raise
         diar = Diarization()
+    if diar.vectors and not diar.segments:
+        raise RunError(f"в {path} нет segments: сканируйте саму запись")
     seconds: dict[str, float] = {}
     for seg in diar.segments:
         seconds[seg.speaker] = seconds.get(seg.speaker, 0.0) + seg.end - seg.start
