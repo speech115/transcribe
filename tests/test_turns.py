@@ -1,3 +1,4 @@
+import pytest
 from conftest import words
 
 from transcribe.turns import assign_speakers, build_turns
@@ -41,3 +42,14 @@ def test_cues_respect_limits_but_a_long_word_stays_whole():
 def test_long_pause_starts_a_new_turn():
     spoken = words((0.0, 1.0, "раз"), (2.5, 3.0, "два"), (4.6, 5.0, "три"))
     assert [t["text"] for t in build_turns(spoken, [Segment(0, 5, "S1")])] == ["раз два", "три"]
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "marked"),
+    [(1.6, 3.0, True), (1.7, 2.2, True), (1.7, 3.0, False), (1, 1.2, False)],
+)
+def test_only_noticeable_talk_over_is_marked(start, end, marked):
+    (turn,) = build_turns(
+        words((0.0, 2.0, "говорю")), [Segment(0.0, 2.0, "S1"), Segment(start, end, "S2")]
+    )
+    assert turn.get("overlap") == (["S2"] if marked else None)

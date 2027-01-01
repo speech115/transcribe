@@ -1,7 +1,7 @@
 import pytest
 
 from transcribe import RunError, cli
-from transcribe.voices import add_voice
+from transcribe.voices import add_voice, load_voices
 
 
 @pytest.fixture
@@ -84,3 +84,9 @@ def test_voice_commands(monkeypatch, capsys):
     assert capsys.readouterr().out == (
         'Серёжа <- S1 (1 sample(s))\n{"speakers": {"Серёжа": "call"}}\n'
     )
+    add_voice("Серёжа", (1.0, 0.0))
+    add_voice("Аня", (0.0, 1.0))
+    assert cli.main(["voice", "remove", "Серёжа"]) == 0
+    assert list(load_voices()) == ["Аня"]
+    assert cli.main(["voice", "remove", "Серёжа"]) == 2
+    assert "голос не найден: Серёжа" in capsys.readouterr().err

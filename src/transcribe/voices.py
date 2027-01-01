@@ -7,7 +7,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from itertools import combinations
 from typing import Any, NamedTuple
 
-from . import config, parsing
+from . import RunError, config, parsing
 
 type Vector = tuple[float, ...]
 
@@ -99,7 +99,19 @@ def add_voice(name: str, vector: Vector) -> int:
     if not old or len(old.vector) != len(vector):
         old = Voice((0.0,) * len(vector), 0)
     mean = normalize(a * old.samples + b for a, b in zip(old.vector, vector, strict=True))
-    store[name] = Voice(mean, old.samples + 1)
+    _save_voices({**store, name: Voice(mean, old.samples + 1)})
+    return old.samples + 1
+
+
+def remove_voice(name: str) -> None:
+    store = load_voices()
+    if name not in store:
+        raise RunError(f"голос не найден: {name}")
+    del store[name]
+    _save_voices(store)
+
+
+def _save_voices(store: Mapping[str, Voice]) -> None:
     voices = {
         name: {"embedding": [round(v, 6) for v in voice.vector], "samples": voice.samples}
         for name, voice in sorted(store.items())
@@ -110,4 +122,3 @@ def add_voice(name: str, vector: Vector) -> int:
     staged.touch(0o600)
     staged.write_text(json.dumps({"voices": voices}, ensure_ascii=False, indent=2), "utf-8")
     os.replace(staged, path)
-    return old.samples + 1

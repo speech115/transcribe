@@ -67,7 +67,7 @@ def test_recognition_errors_are_run_errors(engines, call, tmp_path, monkeypatch)
 
 def test_finished_files(engines, call, tmp_path):
     engines.words = words((0.0, 0.2, "джи"), (0.2, 0.4, "брейн,"), (3725.0, 3725.9, "да"))
-    spans = (0.0, 1.0, "S1"), (3725.0, 3726.0, "Аня")
+    spans = (0.0, 1.0, "S1"), (0.1, 0.4, "Аня"), (3725.0, 3726.0, "Аня")
     vectors = {"S1": (1.0, 0.0), "Аня": (0.0, 0.123456)}
     engines.diar = Diarization([Segment(*span) for span in spans], vectors)
     opts = OPTIONS._replace(srt=True, vocab=Vocab({("джи", "брейн"): "GBrain"}, {}))
@@ -84,12 +84,13 @@ def test_finished_files(engines, call, tmp_path):
     }
     said = words((0.0, 0.4, "GBrain,"), (3725.0, 3725.9, "да"))
     turns = [{"speaker": who, **word} for who, word in zip(("S1", "Аня"), said, strict=True)]
+    turns[0]["overlap"] = ["Аня"]
     assert data == info | {"turns": turns, "words": said}
     embeddings = {"S1": [1.0, 0.0], "Аня": [0.0, 0.12346]}
     assert manifest == info | {"diarization_error": None, "speaker_embeddings": embeddings}
     text = (tmp_path / "out/transcript.md").read_text()
     assert text.startswith('---\nsource: "call.m4a"\nduration: 00:01\nspeakers: 2\n')
-    assert text.endswith("---\n\n**[00:00 · S1]** GBrain,\n\n**[1:02:05 · Аня]** да\n")
+    assert text.endswith("---\n\n**[00:00 · S1 (+Аня)]** GBrain,\n\n**[1:02:05 · Аня]** да\n")
     assert (tmp_path / "out/transcript.srt").read_text() == (
         "1\n00:00:00,000 --> 00:00:00,400\nS1: GBrain,\n\n"
         "2\n01:02:05,000 --> 01:02:05,900\nАня: да\n"
@@ -127,3 +128,14 @@ def test_link_is_the_source(engines, tmp_path, monkeypatch, write_wav):
     run("https://youtu.be/id", tmp_path / "out", tmp_path, OPTIONS)
     manifest = _load(tmp_path / "out")
     assert (manifest["source"], manifest["source_path"]) == ("https://youtu.be/id", None)
+
+
+def test_steps_are_shown_only_in_a_terminal(engines, call, tmp_path, monkeypatch, capsys):
+    run(call, None, tmp_path, OPTIONS)
+    assert capsys.readouterr().err == ""
+    monkeypatch.setattr("sys.stderr.isatty", lambda: True)
+    engines.words = []
+    with pytest.raises(RunError):
+        run(call, None, tmp_path, OPTIONS)
+    steps = capsys.readouterr().err.split("\r\033[K")
+    assert steps == ["", "Готовлю звук…", "Распознаю речь…", ""]
