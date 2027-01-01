@@ -1,4 +1,6 @@
 import shutil
+import wave
+from array import array
 from pathlib import Path
 
 import pytest
@@ -8,10 +10,6 @@ from transcribe.media import LocalFile, YouTube, parse_source, prepare
 
 needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
 RATE = 16000
-
-
-def _tone(seconds, level=6000):
-    return [level if (i // 8) % 2 == 0 else -level for i in range(RATE * seconds)]
 
 
 @pytest.mark.parametrize(
@@ -29,7 +27,7 @@ def test_bad_sources_are_rejected(url, error):
         parse_source(url)
 
 
-def test_youtube_audio_is_downloaded_once_and_never_split(monkeypatch, tmp_path, write_wav):
+def test_youtube_audio_is_downloaded_once(monkeypatch, tmp_path, write_wav):
     ready, cmds = write_wav("ready.wav"), []
 
     def fake_run(cmd):
@@ -41,38 +39,19 @@ def test_youtube_audio_is_downloaded_once_and_never_split(monkeypatch, tmp_path,
     monkeypatch.setattr(media, "run_cmd", fake_run)
     source = parse_source("https://youtu.be/id?list=PL1")
     assert source == YouTube("https://youtu.be/id?list=PL1")
-    result = prepare(source, tmp_path, "auto", denoise=False)
+    result = prepare(source, tmp_path)
     assert [cmd[0] for cmd in cmds] == ["yt-dlp", "ffmpeg"] and "--no-playlist" in cmds[0]
-    assert (result.title, result.duration, len(result.tracks)) == ("A real title", 1.0, 1)
+    assert (result.title, result.duration) == ("A real title", 1.0)
 
 
 @needs_ffmpeg
-@pytest.mark.parametrize(
-    ("right", "tracks"),
-    [(_tone(2) + [0] * RATE * 2, 2), ([0] * RATE * 2 + _tone(2), 1), ([0] * RATE * 4, 1)],
-    ids=["takes turns", "same side", "one channel silent"],
-)
-def test_only_a_call_with_one_person_per_channel_is_split(write_wav, tmp_path, right, tracks):
-    left = [0] * RATE * 2 + _tone(2)
-    source = LocalFile(write_wav("call.wav", left, right))
-    assert len(prepare(source, tmp_path, "auto", denoise=True).tracks) == tracks
-    assert len(prepare(source, tmp_path, "mono", denoise=False).tracks) == 1
-
-
-@needs_ffmpeg
-def test_call_with_long_opening_monologue_is_split(write_wav, tmp_path):
-    speaks_left = [i < RATE * 45 or (i // (RATE * 5)) % 2 == 0 for i in range(RATE * 120)]
-    tone = _tone(120)
-    left = [s if on else 0 for s, on in zip(tone, speaks_left, strict=True)]
-    right = [0 if on else s for s, on in zip(tone, speaks_left, strict=True)]
-    source = LocalFile(write_wav("call.wav", left, right))
-    assert len(prepare(source, tmp_path, "auto", denoise=False).tracks) == 2
-
-
-@needs_ffmpeg
-def test_forced_split_needs_two_channels(write_wav, tmp_path):
-    with pytest.raises(RunError, match="2-канальное стерео"):
-        prepare(LocalFile(write_wav("mono.wav")), tmp_path, "split", denoise=False)
+def test_stereo_is_mixed_down_to_mono(write_wav, tmp_path):
+    source = LocalFile(write_wav("call.wav", [8000] * 48000, [0] * 48000, rate=48000))
+    result = prepare(source, tmp_path)
+    with wave.open(str(result.audio), "rb") as wf:
+        assert (wf.getnchannels(), wf.getframerate(), result.duration) == (1, RATE, 1.0)
+        samples = array("h", wf.readframes(RATE))
+    assert samples[RATE // 2] == pytest.approx(4000, abs=5)
 
 
 def test_missing_program_and_failed_command_are_run_errors():

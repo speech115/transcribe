@@ -74,16 +74,10 @@ def build_turns(
     max_chars: int = 600,
     max_duration: float = math.inf,
 ) -> list[Turn]:
-    """Join words into turns. Words tagged per channel do not interrupt the other channel."""
-    by_channel = any("speaker" in word for word in words)
-    speakers = (
-        [word.get("speaker") for word in words] if by_channel else assign_speakers(words, segments)
-    )
+    """Join time-ordered words into turns."""
     turns: list[Turn] = []
-    current: dict[str | None, Turn] = {}
-    for word, speaker in zip(words, speakers, strict=True):
-        lane, text = speaker if by_channel else None, word["text"].strip()
-        turn = current.get(lane)
+    for word, speaker in zip(words, assign_speakers(words, segments), strict=True):
+        text, turn = word["text"].strip(), turns[-1] if turns else None
         if (
             turn
             and turn["speaker"] == speaker
@@ -94,15 +88,11 @@ def build_turns(
             turn["text"] += " " + text
             turn["end"] = max(turn["end"], word["end"])
         else:
-            current[lane] = {
-                "speaker": speaker,
-                "start": word["start"],
-                "end": word["end"],
-                "text": text,
-            }
-            turns.append(current[lane])
+            turns.append(
+                {"speaker": speaker, "start": word["start"], "end": word["end"], "text": text}
+            )
     ordered = sorted(segments, key=lambda seg: seg.start)
     for turn in turns:
         if over := dict.fromkeys(seg.speaker for seg in ordered if _talks_over(turn, seg)):
             turn["overlap"] = list(over)
-    return sorted(turns, key=lambda turn: turn["start"])
+    return turns

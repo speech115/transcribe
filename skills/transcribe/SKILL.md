@@ -29,7 +29,7 @@ set `PYTHONPATH`, or call `python -m transcribe`. If missing, reinstall with
 health with `transcribe doctor`.
 
 Language, engine, and speaker count are automatic; run `transcribe --help` for
-flags (`--speakers 2-4`, `--channels auto|mono|split`, `--vocab PATH`, `--denoise`).
+flags (`--speakers 2-4`, `--vocab PATH`).
 Enroll/manage speaker voiceprints (`~/.config/transcribe/voices.json`) with
 `transcribe voice add|list|scan|remove` (`scan` prints who speaks in a recording as JSON). `transcribe voice add NAME <transcript-dir> --speaker S1`
 also replaces `S1` with the name in that finished transcript, and later calls get the
@@ -52,7 +52,7 @@ HuggingFace loading can fail inside a restricted sandbox otherwise:
 
 Read `manifest.json` before reporting metrics. If `diarization.status` is
 `failed`, include `diarization.error` and tell the user the transcript has no speaker
-labels, or only per-channel ones (`CH1`, `CH2`) when `diarization.fallback` is `channels`. Read `transcript.md` only for follow-up work with the text.
+labels. Read `transcript.md` only for follow-up work with the text.
 
 ## Privacy and engines
 
