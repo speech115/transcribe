@@ -1,167 +1,120 @@
 import json
-from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from conftest import words
 
-from transcribe import RunError, enroll
-from transcribe.artifacts import Transcript, publish, render
-from transcribe.enroll import enroll_voice, scan_voices
-from transcribe.fluid import Diarization, _parse_diarization
-from transcribe.media import LocalFile, Media
-from transcribe.voices import (
-    Segment,
-    Voice,
-    add_voice,
-    load_voices,
-    match_speakers,
-    normalize,
-    remove_voice,
-    similarity,
-    speaker_vectors,
-    voices_path,
-)
+from transcribe import RunError, fluid
+from transcribe.fluid import diarize, enroll_voice, scan_voices
+from transcribe.voices import Voice, add_voice, load_voices, match_speakers
 
 
-def test_only_a_usable_direction_is_kept():
-    assert normalize([]) == normalize([0.0, 0.0]) == normalize([float("nan")]) == ()
-    assert similarity((1.0,), (1.0, 2.0)) == 0.0
+@pytest.fixture
+def engine(monkeypatch, tmp_path):
+    """FluidAudio and ffmpeg: `reply` is what the diarizer writes, or the error it fails with."""
+    state = type("Engine", (), {"reply": {"segments": []}, "flags": []})
+
+    def run_cmd(cmd):
+        if isinstance(state.reply, Exception):
+            raise state.reply
+        state.flags = cmd[cmd.index("ane") + 1 : -2]
+        cmd[-1].write_text(json.dumps(state.reply))
+
+    monkeypatch.setattr(fluid, "run_cmd", run_cmd)
+    monkeypatch.setattr(fluid, "prepare", lambda *_: SimpleNamespace(audio="a.wav"))
+    return state
 
 
-def test_long_segments_weigh_more_and_names_match_one_to_one():
-    vectors = speaker_vectors(
-        [
-            Segment(0.0, 1.0, "S1", embedding=(0.0, 1.0)),
-            Segment(1.0, 10.0, "S1", embedding=(1.0, 0.0)),
-            Segment(10.0, 12.0, "S2", embedding=(0.95, 0.31)),
-            Segment(12.0, 13.0, "S3"),
-        ]
-    )
-    assert set(vectors) == {"S1", "S2"} and vectors["S1"][0] > 0.99
-    store = {"Серёжа": Voice((1.0, 0.0), 1), "Аня": Voice((0.0, 1.0), 1)}
-    assert match_speakers(vectors, store) == {"S1": "Серёжа"}
-
-
-def test_voice_samples_are_averaged_and_removed(tmp_path: Path):
-    path = tmp_path / "voices.json"
-    assert load_voices(path) == {}
-    assert add_voice(path, "Серёжа", [1.0, 0.0]) == 1
-    assert add_voice(path, "Серёжа", [0.0, 1.0]) == 2
-    voice = load_voices(path)["Серёжа"]
-    assert voice.samples == 2 and voice.vector == pytest.approx((0.707106, 0.707106), abs=1e-4)
-    assert path.stat().st_mode & 0o777 == 0o600
-    assert add_voice(path, "Серёжа", [1.0, 0.0]) == 3
-    assert load_voices(path)["Серёжа"].vector == pytest.approx((0.863, 0.505), abs=1e-3)
-    with pytest.raises(RunError, match="некорректный вектор"):
-        add_voice(path, "Аня", [0.0, 0.0])
-    remove_voice(path, "Серёжа")
-    with pytest.raises(RunError, match="голос не найден"):
-        remove_voice(path, "Серёжа")
-
-
-@pytest.mark.parametrize("text", ["{not json", "[]", '{"voices": {"A": {}}}'])
-def test_corrupt_voice_file_is_a_run_error(tmp_path: Path, text: str):
-    path = tmp_path / "bad.json"
-    path.write_text(text, encoding="utf-8")
-    with pytest.raises(RunError, match="некорректный файл голосов"):
-        load_voices(path)
+def _found(*items):
+    keys = "startTimeSeconds", "endTimeSeconds", "speakerId", "embedding"
+    return {"segments": [dict(zip(keys, item, strict=True)) for item in items]}
 
 
 @pytest.mark.parametrize(
-    ("embeddings", "merge", "speakers"),
+    ("embeddings", "count", "speakers"),
     [
-        ({"b": (1, 0), "a": (0.9, 0.1)}, False, ["S1", "S2"]),
-        ({"b": (1, 0), "a": (0.9, 0.1)}, True, ["S1", "S1"]),
-        ({"c": (0.75, 0.66), "b": (0, 1), "a": (1, 0)}, True, ["S1", "S2", "S1"]),
-        ({"b": (0.66, 0.75), "a": (1, 0)}, True, ["S1", "S2"]),
+        ({"b": (1, 0), "a": (0.9, 0.1)}, "2", ["S1", "S2"]),
+        ({"b": (1, 0), "a": (0.9, 0.1)}, "auto", ["S1", "S1"]),
+        ({"c": (0.75, 0.66), "b": (0, 1), "a": (1, 0)}, "auto", ["S1", "S2", "S1"]),
+        ({"b": (0.66, 0.75), "a": (1, 0)}, "auto", ["S1", "S2"]),
     ],
 )
 def test_speakers_are_numbered_by_first_appearance_and_near_identical_ones_merged(
-    tmp_path, embeddings, merge, speakers
+    engine, embeddings, count, speakers
 ):
-    found = [
-        {
-            "startTimeSeconds": -i,
-            "endTimeSeconds": 1 - i,
-            "speakerId": name,
-            "qualityScore": 1,
-            "embedding": vector,
-        }
-        for i, (name, vector) in enumerate(embeddings.items(), 1 - len(embeddings))
-    ]
-    path = tmp_path / "reply.json"
-    path.write_text(json.dumps({"segments": found}))
-    assert [s.speaker for s in _parse_diarization(path, merge=merge).segments] == speakers
+    found = [(i, i + 1, name, vector) for i, (name, vector) in enumerate(embeddings.items())]
+    engine.reply = _found(*reversed(found))
+    assert [seg.speaker for seg in diarize("a.wav", count, {}).segments] == speakers
+    assert engine.flags == ([] if count == "auto" else ["--num-speakers", "2"])
 
 
-def _finished_transcript(folder):
-    spoken = words((0.0, 0.9, "S1: привет"), (1.0, 1.9, "S2"), (3725.0, 3725.9, "ответ"))
-    spans = (0.0, 2.0, "S1", 1.0), (1.4, 2.0, "S2", 0.5), (3725.0, 3726.0, "S2", 1.0)
-    vectors = {"S1": (1.0, 0.0), "S2": (0.0, 1.0)}
-    transcript = Transcript(spoken, "ru", Diarization(tuple(Segment(*s) for s in spans), vectors))
-    media = Media("call", Path("a.wav"), 6.0)
-    publish(folder, render(LocalFile(Path("call.wav")), media, transcript, ("srt", "vtt")))
+def test_long_segments_weigh_more_and_known_voices_get_names(engine):
+    engine.reply = _found((0, 9, "a", (1, 0)), (9, 10, "a", (0, 1)), (10, 11, "b", (-1, 0)))
+    segments, vectors = diarize("a.wav", "auto", {"Серёжа": Voice((1.0, 0.0), 1)})
+    assert [seg.speaker for seg in segments] == ["Серёжа", "Серёжа", "S2"]
+    assert vectors["Серёжа"] == pytest.approx((0.9939, 0.1104), abs=1e-3)
 
 
-def test_finished_transcript_shows_overlaps_and_gives_its_voices(tmp_path: Path):
-    out = tmp_path / "call"
-    _finished_transcript(out)
-    assert "· S1 (+S2)]** S1: привет S2" in (out / "transcript.md").read_text()
-    assert (out / "transcript.srt").read_text().startswith("1\n00:00:00,000 --> 00:00:01,900\nS1: ")
-    assert (out / "transcript.vtt").read_text().startswith("WEBVTT\n\n00:00:00.000 --> ")
-    assert "\n\n2\n01:02:05,000 --> 01:02:05,900\nS2: ответ" in (out / "transcript.srt").read_text()
-    with pytest.raises(RunError, match="--speaker"):
-        enroll_voice("Аня", str(out))
-    assert enroll_voice("Аня", str(out), "S2") == ("S2", 1)
-    assert enroll_voice(" Серёжа ", str(out), "S1") == ("S1", 1)
-    assert set(load_voices(voices_path())) == {"Аня", "Серёжа"}
+@pytest.mark.parametrize("reply", [{}, {"segments": "junk"}, _found((None, 1, "a", ()))])
+def test_malformed_reply_and_engine_failure_are_run_errors(engine, reply):
+    engine.reply = reply
+    with pytest.raises(RunError, match="некорректные segments"):
+        diarize("a.wav", "auto", {})
+    engine.reply = RunError("CoreML boom")
+    with pytest.raises(RunError, match="boom"):
+        scan_voices("a.wav")
 
 
-def test_scan_names_known_voices_and_saved_scan_can_be_enrolled(monkeypatch, tmp_path, voices_file):
-    audio, saved = tmp_path / "call.wav", tmp_path / "scan.json"
-    audio.write_bytes(b"audio")
-    add_voice(voices_file, "Серёжа", [1.0, 0.0])
-    segments = (Segment(0.0, 30.0, "S1"), Segment(30.0, 70.0, "S2"), Segment(70.0, 80.0, "S1"))
-    diar = Diarization(segments=segments, vectors={"S1": (1.0, 0.0), "S2": (0.0, 1.0)})
-    monkeypatch.setattr(enroll, "_diarize_media", lambda *_: diar)
-    first = scan_voices(str(audio))
-    assert first["speakers"] == {
-        "S1": {"name": "Серёжа", "seconds": 40.0},
-        "S2": {"name": None, "seconds": 40.0},
+def test_names_match_one_to_one_and_skip_voices_of_another_engine():
+    store = {"Аня": Voice((1.0, 0.0), 1), "Олег": Voice((0.8, 0.6), 1), "X": Voice((1.0,), 1)}
+    vectors = {"S1": (1.0, 0.0), "S2": (0.96, 0.28), "S3": (-1.0, 0.0)}
+    assert match_speakers(vectors, store) == {"S1": "Аня", "S2": "Олег"}
+
+
+def test_voice_samples_are_averaged(config):
+    assert load_voices() == {}
+    assert [add_voice("Серёжа", vec) for vec in ((1.0, 0.0), (0.0, 1.0), (1.0, 0.0))] == [1, 2, 3]
+    assert load_voices()["Серёжа"].vector == pytest.approx((0.863, 0.505), abs=1e-3)
+    assert add_voice("Серёжа", (1.0, 0.0, 0.0)) == 1  # another engine: start over
+    assert (config / "voices.json").stat().st_mode & 0o777 == 0o600
+    assert [path.name for path in config.iterdir()] == ["voices.json"]
+
+
+@pytest.mark.parametrize("text", ["{not json", "[]", '{"voices": {"A": {}}}'])
+def test_corrupt_voice_file_is_a_run_error(config, text):
+    (config / "voices.json").write_text(text)
+    with pytest.raises(RunError, match="некорректный файл голосов"):
+        add_voice("Аня", (1.0,))
+    assert (config / "voices.json").read_text() == text
+
+
+def test_scan_names_known_voices_and_can_be_matched_and_enrolled_later(engine, tmp_path):
+    add_voice("Серёжа", (1.0, 0.0))
+    engine.reply = _found((0, 30, "a", (1, 0)), (30, 70, "b", (0, 1)), (70, 80, "a", (1, 0)))
+    first = scan_voices("call.wav")
+    assert first == {
+        "speakers": {
+            "S1": {"name": "Серёжа", "seconds": 40.0},
+            "S2": {"name": None, "seconds": 40.0},
+        },
+        "segments": [[0.0, 30.0, "S1"], [30.0, 70.0, "S2"], [70.0, 80.0, "S1"]],
+        "speaker_embeddings": {"S1": [1.0, 0.0], "S2": [0.0, 1.0]},
+        "known_voices": ["Серёжа"],
     }
-    assert first["segments"] == [[0.0, 30.0, "S1"], [30.0, 70.0, "S2"], [70.0, 80.0, "S1"]]
-    saved.write_text(json.dumps(first))
-    enroll_voice("Аня", str(saved), "S2")
-    audio.unlink()
-    again = scan_voices(str(saved))
-    assert again["speakers"]["S2"] == {"name": "Аня", "seconds": 40.0}
-    assert again["known_voices"] == ["Аня", "Серёжа"]
-
-
-def test_saved_scan_without_segments_is_rejected_but_can_be_enrolled(tmp_path: Path):
     saved = tmp_path / "scan.json"
-    saved.write_text('{"speaker_embeddings": {"S1": [1.0, 0.0]}}')
+    saved.write_text(json.dumps(first))
+    with pytest.raises(RunError, match="--speaker, один из: S1, S2"):
+        enroll_voice("Аня", str(saved))
+    assert enroll_voice(" Аня ", str(saved), "S2") == ("S2", 1)
+    assert scan_voices(str(saved))["speakers"]["S2"] == {"name": "Аня", "seconds": 40.0}
+
+
+def test_transcript_folder_gives_a_voice_but_is_not_a_scan(tmp_path):
+    (tmp_path / "manifest.json").write_text('{"speaker_embeddings": {"S1": [1.0, 0.0]}}')
     with pytest.raises(RunError, match="нет segments"):
-        scan_voices(str(saved))
-    assert enroll_voice("Аня", str(saved)) == ("S1", 1)
+        scan_voices(str(tmp_path))
+    assert enroll_voice("Аня", str(tmp_path)) == ("S1", 1)
 
 
-@pytest.mark.parametrize(("speaker", "count"), [(None, 1), ("S1", "auto")])
-def test_one_voice_is_expected_when_no_speaker_is_named(monkeypatch, speaker, count):
-    asked = []
-
-    def diarize(path, speakers):
-        asked.append(speakers)
-        return Diarization(vectors={"S1": (1.0, 0.0)})
-
-    monkeypatch.setattr(enroll, "_diarize_media", diarize)
-    assert enroll_voice("Аня", "call.wav", speaker) == ("S1", 1) and asked == [count]
-
-
-def test_scan_of_silence_has_no_speakers(monkeypatch, tmp_path: Path):
-    def silent(*_):
-        raise RunError("noSpeechDetected")
-
-    (tmp_path / "quiet.wav").write_bytes(b"audio")
-    monkeypatch.setattr(enroll, "_diarize_media", silent)
-    assert scan_voices(str(tmp_path / "quiet.wav"))["speakers"] == {}
+def test_scan_of_silence_has_no_speakers(engine):
+    engine.reply = RunError("FluidAudio: noSpeechDetected")
+    assert scan_voices("quiet.wav")["speakers"] == {}

@@ -5,15 +5,15 @@ import pytest
 
 
 def words(*items):
-    return tuple({"start": start, "end": end, "text": text} for start, end, text in items)
+    return [{"start": start, "end": end, "text": text} for start, end, text in items]
 
 
 @pytest.fixture(autouse=True)
-def voices_file(monkeypatch, tmp_path):
+def config(monkeypatch, tmp_path):
     """Keep the developer's own vocabulary and voiceprints out of the tests."""
-    monkeypatch.setenv("TRANSCRIBE_VOCAB", str(tmp_path / "no-vocab.txt"))
-    monkeypatch.setenv("TRANSCRIBE_VOICES", str(tmp_path / "voices.json"))
-    return tmp_path / "voices.json"
+    monkeypatch.setenv("TRANSCRIBE_CONFIG", str(tmp_path / "config"))
+    (tmp_path / "config").mkdir()
+    return tmp_path / "config"
 
 
 @pytest.fixture

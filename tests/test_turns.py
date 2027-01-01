@@ -1,39 +1,19 @@
-from random import Random
-
-import pytest
 from conftest import words
 
-from transcribe import turns
-from transcribe.turns import assign_speaker, build_turns
+from transcribe.turns import assign_speakers, build_turns
 from transcribe.voices import Segment
 
 
-def test_speaker_window_matches_full_scan(monkeypatch):
-    rnd, compared = Random(7), []
-    starts = sorted(rnd.uniform(0, 500) for _ in range(300))
-    diar = [
-        Segment(s, s + rnd.uniform(1, 30), f"S{i % 3}", rnd.random()) for i, s in enumerate(starts)
-    ]
-    starts = sorted(rnd.uniform(0, 550) for _ in range(700))
-    spoken = words(*((s, s + rnd.uniform(0.05, 3), "word") for s in starts))
-
-    def check(word, near):
-        compared.append(len(near))
-        found = assign_speaker(word, near)
-        assert found == assign_speaker(word, diar)
-        return found
-
-    monkeypatch.setattr(turns, "assign_speaker", check)
-    build_turns(spoken, diar)
-    assert 0 < sum(compared) < len(spoken) * len(diar) / 5
+def _speakers(span, *diar):
+    return assign_speakers(words((*span, "да")), [Segment(*item) for item in diar])
 
 
-def test_best_quality_speaker_wins_then_the_nearest_one():
-    (word,) = words((1.0, 2.0, "да"))
-    both = [Segment(0.0, 2.0, "S1", 0.5), Segment(1.5, 3.0, "S2", 0.9)]
-    assert assign_speaker(word, both) == "S2"
-    assert assign_speaker(word, [Segment(6.0, 7.0, "S1"), Segment(5.0, 6.0, "S2")]) == "S2"
-    assert assign_speaker(word, [Segment(8.0, 9.0, "S1")]) is None
+def test_speaker_who_shares_most_of_the_word_wins_then_the_nearest_one():
+    assert _speakers((1.0, 2.0), (0.0, 1.4, "S1"), (1.3, 3.0, "S2")) == ["S2"]
+    assert _speakers((1.0, 2.0), (0.0, 2.0, "S2"), (0.5, 3.0, "S1")) == ["S2"]
+    assert _speakers((6.5, 7.0), (0.0, 5.0, "S1"), (9.0, 10.0, "S2")) == ["S1"]
+    assert _speakers((1.0, 2.0), (8.0, 9.0, "S1")) == [None]
+    assert _speakers((8.0, 9.0), (1.0, 2.0, "S1")) == [None]
 
 
 def test_stray_word_goes_back_to_the_person_speaking():
@@ -61,13 +41,3 @@ def test_cues_respect_limits_but_a_long_word_stays_whole():
 def test_long_pause_starts_a_new_turn():
     spoken = words((0.0, 1.0, "раз"), (2.5, 3.0, "два"), (4.6, 5.0, "три"))
     assert [t["text"] for t in build_turns(spoken, [Segment(0, 5, "S1")])] == ["раз два", "три"]
-
-
-@pytest.mark.parametrize(
-    ("start", "end", "marked"),
-    [(1.6, 3.0, True), (1.7, 2.2, True), (1.7, 3.0, False), (1, 1.2, False)],
-)
-def test_only_noticeable_talk_over_is_marked(start, end, marked):
-    diar = [Segment(0.0, 2.0, "S1", 1.0), Segment(start, end, "S2", 0.5)]
-    (turn,) = build_turns(words((0.0, 2.0, "говорю")), diar)
-    assert turn.get("overlap") == (["S2"] if marked else None)

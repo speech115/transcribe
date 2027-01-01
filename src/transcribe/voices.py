@@ -1,15 +1,13 @@
-from __future__ import annotations
+"""Voiceprints: telling speakers apart and remembering them by name."""
 
 import json
 import math
 import os
-import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from itertools import combinations
-from pathlib import Path
 from typing import Any, NamedTuple
 
-from . import RunError, parsing
+from . import config, parsing
 
 type Vector = tuple[float, ...]
 
@@ -23,7 +21,6 @@ class Segment(NamedTuple):
     start: float
     end: float
     speaker: str
-    quality: float = 1.0
     embedding: Vector = ()
 
 
@@ -32,17 +29,14 @@ class Voice(NamedTuple):
     samples: int
 
 
-type VoiceStore = Mapping[str, Voice]
-
-
 def normalize(vec: Iterable[float]) -> Vector:
-    """Unit vector, or () when there is no direction to keep."""
     values = tuple(vec)
     norm = math.hypot(*values)
-    return tuple(v / norm for v in values) if 0 < norm < math.inf else ()
+    return tuple(v / norm for v in values)
 
 
 def similarity(a: Vector, b: Vector) -> float:
+    """Voices saved by another engine have another length and match nobody."""
     return math.sumprod(a, b) if len(a) == len(b) else 0.0
 
 
@@ -50,12 +44,10 @@ def speaker_vectors(segments: Iterable[Segment]) -> dict[str, Vector]:
     """Mean voice of every speaker, weighted by segment length."""
     sums: dict[str, list[float]] = {}
     for seg in segments:
-        if seg.embedding:
-            weight = seg.end - seg.start
-            total = sums.get(seg.speaker, [0.0] * len(seg.embedding))
-            pairs = zip(total, seg.embedding, strict=True)
-            sums[seg.speaker] = [acc + weight * v for acc, v in pairs]
-    return {speaker: vec for speaker, total in sums.items() if (vec := normalize(total))}
+        total = sums.get(seg.speaker, [0.0] * len(seg.embedding))
+        pairs = zip(total, seg.embedding, strict=True)
+        sums[seg.speaker] = [acc + (seg.end - seg.start) * v for acc, v in pairs]
+    return {speaker: normalize(total) for speaker, total in sums.items() if any(total)}
 
 
 def merge_same_voice(segments: Sequence[Segment]) -> Sequence[Segment]:
@@ -65,10 +57,8 @@ def merge_same_voice(segments: Sequence[Segment]) -> Sequence[Segment]:
     after they move away from the microphone.
     """
     vectors = speaker_vectors(segments)
-    score, keep, drop = max(
-        ((similarity(vectors[a], vectors[b]), a, b) for a, b in combinations(vectors, 2)),
-        default=(0.0, "", ""),
-    )
+    pairs = [(similarity(vectors[a], vectors[b]), a, b) for a, b in combinations(vectors, 2)]
+    score, keep, drop = max(pairs, default=(0.0, "", ""))
     if score < SAME_VOICE_MIN:
         return segments
     return merge_same_voice(
@@ -76,7 +66,7 @@ def merge_same_voice(segments: Sequence[Segment]) -> Sequence[Segment]:
     )
 
 
-def match_speakers(vectors: Mapping[str, Vector], store: VoiceStore) -> dict[str, str]:
+def match_speakers(vectors: Mapping[str, Vector], store: Mapping[str, Voice]) -> dict[str, str]:
     """One-to-one speaker names, the closest pairs first."""
     scored = (
         (similarity(vec, voice.vector), speaker, name)
@@ -90,12 +80,8 @@ def match_speakers(vectors: Mapping[str, Vector], store: VoiceStore) -> dict[str
     return names
 
 
-def voices_path() -> Path:
-    default = "~/.config/transcribe/voices.json"
-    return Path(os.environ.get("TRANSCRIBE_VOICES", "").strip() or default).expanduser()
-
-
-def load_voices(path: Path) -> dict[str, Voice]:
+def load_voices() -> dict[str, Voice]:
+    path = config("voices.json")
     if not path.is_file():
         return {}
     with parsing(f"некорректный файл голосов {path}"):
@@ -106,40 +92,22 @@ def load_voices(path: Path) -> dict[str, Voice]:
         }
 
 
-def _save_voices(path: Path, store: VoiceStore) -> None:
+def add_voice(name: str, vector: Vector) -> int:
+    """Average a new sample into the named voice; returns how many samples it has now."""
+    store = load_voices()
+    old = store.get(name)
+    if not old or len(old.vector) != len(vector):
+        old = Voice((0.0,) * len(vector), 0)
+    mean = normalize(a * old.samples + b for a, b in zip(old.vector, vector, strict=True))
+    store[name] = Voice(mean, old.samples + 1)
     voices = {
         name: {"embedding": [round(v, 6) for v in voice.vector], "samples": voice.samples}
         for name, voice in sorted(store.items())
     }
+    path = config("voices.json")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".voices-", dir=path.parent) as tmp:
-        staged = Path(tmp) / path.name
-        text = json.dumps({"voices": voices}, ensure_ascii=False, indent=2)
-        staged.write_text(text + "\n", encoding="utf-8")
-        staged.chmod(0o600)
-        os.replace(staged, path)
-
-
-def add_voice(path: Path, name: str, vector: Iterable[float]) -> int:
-    """Average a new sample into the named voice; returns how many samples it has now."""
-    name, vec = name.strip(), normalize(vector)
-    if not name or not vec:
-        raise RunError("пустое имя или некорректный вектор голоса")
-    store = load_voices(path)
-    old = store.get(name)
-    if old and len(old.vector) == len(vec):
-        pairs = zip(old.vector, vec, strict=True)
-        mean = normalize(a * old.samples + b for a, b in pairs)
-        voice = Voice(mean or vec, old.samples + 1)
-    else:
-        voice = Voice(vec, 1)
-    _save_voices(path, {**store, name: voice})
-    return voice.samples
-
-
-def remove_voice(path: Path, name: str) -> None:
-    store = load_voices(path)
-    if name.strip() not in store:
-        raise RunError(f"голос не найден: {name}")
-    del store[name.strip()]
-    _save_voices(path, store)
+    staged = path.with_suffix(".tmp")
+    staged.touch(0o600)
+    staged.write_text(json.dumps({"voices": voices}, ensure_ascii=False, indent=2), "utf-8")
+    os.replace(staged, path)
+    return old.samples + 1

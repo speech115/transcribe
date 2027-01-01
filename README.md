@@ -24,7 +24,7 @@ transcribe call.m4a --speakers auto
 ```
 
 Writes `transcript.md`, `transcript.json`, and `manifest.json` (plus optional
-SRT/VTT subtitles). Run `transcribe --help` for flags.
+SRT subtitles). Run `transcribe --help` for flags.
 
 ## Privacy
 

@@ -1,112 +1,141 @@
-from __future__ import annotations
+"""One recording from the source to the files of its transcript."""
 
+import json
 import re
-import sys
 import tempfile
-from dataclasses import dataclass, field, replace
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from itertools import chain, count
 from pathlib import Path
+from typing import NamedTuple
 
-from . import RunError, fluid, gigaam
-from .artifacts import (
-    ARTIFACT_NAMES,
-    OutDir,
-    SubtitleFormat,
-    Transcript,
-    check_output,
-    publish,
-    render,
-)
-from .fluid import Diarization, Speakers
-from .language import detect_language
-from .media import LocalFile, Source, parse_source, prepare
-from .vocab import VocabEntry, apply_vocab
-from .voices import Voice, VoiceStore
+from . import RunError, Word, fluid, gigaam
+from .fluid import Diarization
+from .media import prepare
+from .turns import Turn, build_turns
+from .vocab import Vocab, apply_vocab
+from .voices import Voice
+
+ENGINE = "gigaam-mlx-multilingual_v2"
+ARTIFACT_NAMES = ("transcript.md", "transcript.json", "manifest.json", "transcript.srt")
 
 
-@dataclass(frozen=True)
-class OutRoot:
-    """A new folder named after the source is created inside."""
-
-    path: Path
-
-
-type Destination = OutDir | OutRoot
+class Options(NamedTuple):
+    speakers: str  # auto, off or a number
+    lang: str
+    srt: bool
+    vocab: Vocab
+    voices: Mapping[str, Voice]
 
 
-@dataclass(frozen=True)
-class RunOptions:
-    speakers: Speakers = "auto"
-    lang: str = "auto"
-    formats: tuple[SubtitleFormat, ...] = ()
-    vocab: tuple[VocabEntry, ...] = ()
-    voices: VoiceStore = field(default_factory=dict[str, Voice])
+class Transcript(NamedTuple):
+    words: list[Word]
+    language: str
+    diar: Diarization = Diarization((), {})
+    error: str | None = None  # why there are no speakers
 
 
-@dataclass(frozen=True)
-class RunResult:
-    files: tuple[Path, ...]  # transcript.md comes first
-    transcript: Transcript
-    duration_s: float
+def run(source: str, out: Path | None, root: Path, opts: Options) -> tuple[list[Path], str]:
+    """Written files, transcript.md first, and a summary line."""
+    if out:
+        _claim(out)
+    with tempfile.TemporaryDirectory() as tmp:
+        media = prepare(source, Path(tmp))
+        found = _transcribe(media.audio, opts)
+    out = out or _new_folder(root, media.title)
+    _claim(out)  # another run may have written there meanwhile
+    speakers = max(len({seg.speaker for seg in found.diar.segments}), 1)
+    length = _clock(media.duration)
+    info = {
+        "source": source if "://" in source else media.path.name,
+        "source_path": None if "://" in source else str(media.path),
+        "duration": media.duration,
+        "speakers": speakers,
+        "language": found.language,
+        "engine": f"{ENGINE} + fluidaudio-offline" if speakers > 1 else ENGINE,
+        "generated": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    turns = build_turns(found.words, found.diar.segments)
+    vectors = {name: [round(v, 5) for v in vec] for name, vec in sorted(found.diar.vectors.items())}
+    files = {
+        "transcript.md": _markdown({**info, "duration": length}, turns),
+        "transcript.json": _to_json({**info, "turns": turns, "words": found.words}),
+        "manifest.json": _to_json(
+            {**info, "diarization_error": found.error, "speaker_embeddings": vectors}
+        ),
+    }
+    if opts.srt:
+        cues = build_turns(found.words, found.diar.segments, max_chars=80, max_duration=6.0)
+        files["transcript.srt"] = _srt(cues, several=speakers > 1)
+    for name, text in files.items():
+        (out / name).write_text(text, encoding="utf-8")
+    warning = f"\n  ⚠ diarization failed: {found.error}" if found.error else ""
+    summary = f"✓ {speakers} спикер(ов) · {length} · {found.language}{warning}"
+    return [out / name for name in files], summary
 
 
-def _stage(text: str) -> None:
-    if sys.stderr.isatty():
-        sys.stderr.write(f"\r\033[K{text}")
-        sys.stderr.flush()
+def _claim(out: Path) -> None:
+    out.mkdir(parents=True, exist_ok=True)
+    if any((out / name).exists() for name in ARTIFACT_NAMES):
+        raise RunError(f"в {out} уже есть расшифровка")
 
 
-def _recognize(wav: Path, opts: RunOptions) -> Transcript:
-    lang = gigaam.probe_language(wav) if opts.lang == "auto" else opts.lang
-    lang = "ru" if lang == "mixed" else lang
-    words = apply_vocab(gigaam.transcribe(wav, lang), opts.vocab)
-    if not words:
-        raise RunError("ASR вернул пустой результат")
-    if lang == "auto":
-        lang = detect_language(" ".join(w["text"] for w in words))
-    return Transcript(words, lang)
-
-
-def _transcribe(wav: Path, opts: RunOptions) -> Transcript:
-    _stage("Transcribing…")
-    if opts.speakers == "off":
-        return _recognize(wav, opts)
-    with fluid.diarizing(wav, opts.speakers, opts.voices) as finish:
-        transcript = _recognize(wav, opts)
-        _stage("Identifying speakers…")
-        try:
-            diar = finish()
-        except RunError as exc:  # a transcript without speakers is still useful
-            diar = Diarization(error=" ".join(str(exc).split())[:500])
-    return replace(transcript, diarization=diar)
-
-
-def _check_destination(source: Source, dest: Destination) -> None:
-    if isinstance(dest, OutDir):
-        check_output(dest)
-        if isinstance(source, LocalFile) and source.path in [dest.path / n for n in ARTIFACT_NAMES]:
-            raise RunError("output would overwrite the source file")
-
-
-def _resolve(dest: Destination, title: str) -> Path:
-    if isinstance(dest, OutDir):
-        return dest.path
+def _new_folder(root: Path, title: str) -> Path:
     name = re.sub(r"\s+", " ", re.sub(r"[\x00-\x1f/:]+", " - ", title)).strip(" .-_")[:180]
-    first = dest.path / (name or "transcript")
+    first = root / (name or "transcript")
     numbered = (first.with_name(f"{first.name} ({i})") for i in count(2))
     return next(path for path in chain([first], numbered) if not path.exists())
 
 
-def run(raw: str, dest: Destination, opts: RunOptions) -> RunResult:
-    source = parse_source(raw)
-    _check_destination(source, dest)
-    with tempfile.TemporaryDirectory() as tmp:
-        _stage("Preparing audio…")
-        media = prepare(source, Path(tmp))
-        transcript = _transcribe(media.audio, opts)
-    _stage("")
-    _check_destination(source, dest)  # another run may have written there meanwhile
-    out = _resolve(dest, media.title)
-    files = render(source, media, transcript, opts.formats, len(opts.vocab))
-    publish(out, files)
-    return RunResult(tuple(out / name for name in files), transcript, media.duration)
+def _transcribe(wav: Path, opts: Options) -> Transcript:
+    with ThreadPoolExecutor(1) as pool:
+        wants_speakers = opts.speakers != "off"
+        job = (
+            pool.submit(fluid.diarize, wav, opts.speakers, opts.voices) if wants_speakers else None
+        )
+        try:
+            words, lang = gigaam.transcribe(wav, opts.lang)
+        except Exception as exc:
+            raise RunError(f"gigaam-mlx: {exc}") from exc
+        if not words:
+            raise RunError("ASR вернул пустой результат")
+        found = Transcript(apply_vocab(words, opts.vocab), lang)
+        try:
+            return found._replace(diar=job.result()) if job else found
+        except RunError as exc:  # a transcript without speakers is still useful
+            return found._replace(error=" ".join(str(exc).split())[:500])
+
+
+def _to_json(data: object) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+def _clock(seconds: float) -> str:
+    minutes, sec = divmod(round(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}:{minutes:02}:{sec:02}" if hours else f"{minutes:02}:{sec:02}"
+
+
+def _markdown(info: Mapping[str, object], turns: Sequence[Turn]) -> str:
+    source = json.dumps(info["source"], ensure_ascii=False)
+    keys = ("duration", "speakers", "language", "engine", "generated")
+    header = ["---", f"source: {source}", *(f"{key}: {info[key]}" for key in keys), "---"]
+    paragraphs = ["\n".join(header)]
+    for turn in turns:
+        who = f" · {turn['speaker']}" if info["speakers"] != 1 and turn["speaker"] else ""
+        paragraphs.append(f"**[{_clock(turn['start'])}{who}]** {turn['text']}")
+    return "\n\n".join(paragraphs) + "\n"
+
+
+def _srt(cues: Sequence[Turn], *, several: bool) -> str:
+    def stamp(seconds: float) -> str:
+        total, ms = divmod(round(seconds * 1000), 1000)
+        return f"{total // 3600:02}:{total // 60 % 60:02}:{total % 60:02},{ms:03}"
+
+    blocks: list[str] = []
+    for number, cue in enumerate(cues, 1):
+        who = f"{cue['speaker'] or 'UNKNOWN'}: " if several else ""
+        span = f"{stamp(cue['start'])} --> {stamp(cue['end'])}"
+        blocks.append(f"{number}\n{span}\n{who}{cue['text']}\n")
+    return "\n".join(blocks)

@@ -1,6 +1,5 @@
 import pytest
 
-from transcribe import RunError
 from transcribe.vocab import apply_vocab, load_vocab
 
 VOCAB = """
@@ -40,6 +39,5 @@ def test_terms_are_replaced_and_ambiguous_ones_only_near_ai_words(tmp_path, text
     assert fixed[0]["end"] == (1.5 if "GBrain" in expected else 0.5)
 
 
-def test_missing_vocabulary_is_a_run_error(tmp_path):
-    with pytest.raises(RunError, match="missing"):
-        load_vocab(tmp_path / "missing.txt")
+def test_missing_vocabulary_is_empty(tmp_path):
+    assert load_vocab(tmp_path / "missing.txt") == ({}, {})

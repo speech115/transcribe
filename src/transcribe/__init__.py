@@ -1,7 +1,7 @@
-from __future__ import annotations
-
+import os
 from collections.abc import Generator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import TypedDict
 
 
@@ -13,6 +13,11 @@ class Word(TypedDict):
     start: float
     end: float
     text: str
+
+
+def config(name: str) -> Path:
+    """Vocabulary, voices and the output root live in one folder."""
+    return Path(os.environ.get("TRANSCRIBE_CONFIG") or "~/.config/transcribe").expanduser() / name
 
 
 @contextmanager

@@ -1,111 +1,45 @@
-from __future__ import annotations
-
 import subprocess
-import tempfile
 import wave
-from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass
+from collections.abc import Sequence
 from pathlib import Path
-from typing import IO
-from urllib.parse import urlsplit
+from typing import NamedTuple
 
 from . import RunError, parsing
 
 RATE = 16000
 
 
-@dataclass(frozen=True)
-class LocalFile:
+class Media(NamedTuple):
     path: Path
-
-
-@dataclass(frozen=True)
-class YouTube:
-    url: str
-
-
-type Source = LocalFile | YouTube
-
-
-@dataclass(frozen=True)
-class Media:
     title: str
     audio: Path
     duration: float
 
 
-def _log() -> IO[str]:
-    return tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace")
-
-
-@contextmanager
-def spawn(cmd: Sequence[str | Path]) -> Generator[Callable[[], str]]:
-    """Run a command in the background; the yielded function waits for it and returns its stdout.
-
-    Leaving the block kills the command if it is still running.
-    """
-    name = Path(cmd[0]).name
-    with _log() as out, _log() as err:
-        try:
-            proc = subprocess.Popen(cmd, stdout=out, stderr=err)
-        except OSError as exc:
-            raise RunError(f"{name}: {exc}") from exc
-
-        def finish() -> str:
-            code = proc.wait()
-            out.seek(0)
-            err.seek(0)
-            text = out.read()
-            if code:
-                raise RunError(f"{name}: {(err.read() or text).strip() or f'код {code}'}")
-            return text
-
-        try:
-            yield finish
-        finally:
-            proc.kill()
-            proc.wait()
-
-
 def run_cmd(cmd: Sequence[str | Path]) -> str:
-    with spawn(cmd) as finish:
-        return finish()
+    name = Path(cmd[0]).name
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, errors="replace", check=False)
+    except OSError as exc:
+        raise RunError(f"{name}: {exc}") from exc
+    if done.returncode:
+        raise RunError(f"{name}: {(done.stderr or done.stdout).strip()}")
+    return done.stdout
 
 
-def parse_source(raw: str) -> Source:
-    if "://" not in raw:
-        if not (path := Path(raw)).is_file():
-            raise RunError(f"файл не найден: {raw}")
-        return LocalFile(path.resolve())
-    url = urlsplit(raw)
-    host = url.hostname or ""
-    is_youtube = host in ("youtube.com", "youtu.be") or host.endswith(".youtube.com")
-    if url.scheme not in ("http", "https") or not is_youtube:
-        raise RunError("поддерживаются локальные файлы и YouTube-ссылки")
-    if url.path.rstrip("/") == "/playlist":
-        raise RunError("плейлисты не поддерживаются; укажите ссылку на видео")
-    return YouTube(raw)
-
-
-def prepare(source: Source, workdir: Path) -> Media:
-    match source:
-        case LocalFile(path):
-            title = path.stem
-        case YouTube(url):
-            path, title = _download(url, workdir)
+def prepare(source: str, workdir: Path) -> Media:
+    """Mono 16 kHz audio of a local file or a link."""
+    path = _download(source, workdir) if "://" in source else Path(source).expanduser().resolve()
     audio = workdir / "audio_16k.wav"
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-ar", str(RATE), "-ac", "1", audio]
     run_cmd(cmd)
     with wave.open(str(audio), "rb") as wf:
-        duration = wf.getnframes() / wf.getframerate()
-    return Media(title, audio, duration)
+        return Media(path, path.stem, audio, wf.getnframes() / RATE)
 
 
-def _download(url: str, workdir: Path) -> tuple[Path, str]:
-    cmd = ["yt-dlp", "--no-playlist", "--no-simulate", "--print", "after_move:%(title)s"]
-    out = run_cmd([*cmd, "-f", "bestaudio", "-o", workdir / "yt_audio.%(ext)s", url])
+def _download(url: str, workdir: Path) -> Path:
+    cmd = ["yt-dlp", "--no-playlist", "--playlist-items", "1", "--no-simulate"]
+    cmd += ["--print", "after_move:filepath", "-f", "bestaudio"]
+    out = run_cmd([*cmd, "-o", workdir / "%(title).200B.%(ext)s", "--", url])
     with parsing("yt-dlp"):
-        (path,) = workdir.glob("yt_audio.*")
-        *_, title = out.strip().splitlines()
-    return path, title
+        return Path(out.splitlines()[-1])
