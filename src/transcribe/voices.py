@@ -51,7 +51,7 @@ def speaker_vectors(segments: Iterable[Segment]) -> dict[str, Vector]:
     sums: dict[str, list[float]] = {}
     for seg in segments:
         if seg.embedding:
-            weight = max(seg.end - seg.start, 0.1)
+            weight = seg.end - seg.start
             total = sums.get(seg.speaker, [0.0] * len(seg.embedding))
             pairs = zip(total, seg.embedding, strict=True)
             sums[seg.speaker] = [acc + weight * v for acc, v in pairs]
@@ -95,19 +95,15 @@ def voices_path() -> Path:
     return Path(os.environ.get("TRANSCRIBE_VOICES", "").strip() or default).expanduser()
 
 
-def _parse_voice(name: str, item: Any) -> Voice:
-    voice = Voice(normalize(item["embedding"]), int(item.get("samples", 1)))
-    if not name.strip() or not voice.vector or voice.samples < 1:
-        raise ValueError(f"некорректная запись голоса {name!r}")
-    return voice
-
-
 def load_voices(path: Path) -> dict[str, Voice]:
     if not path.is_file():
         return {}
     with parsing(f"некорректный файл голосов {path}"):
         data: Any = json.loads(path.read_text(encoding="utf-8"))
-        return {name.strip(): _parse_voice(name, item) for name, item in data["voices"].items()}
+        return {
+            name: Voice(normalize(item["embedding"]), int(item["samples"]))
+            for name, item in data["voices"].items()
+        }
 
 
 def _save_voices(path: Path, store: VoiceStore) -> None:
@@ -118,7 +114,7 @@ def _save_voices(path: Path, store: VoiceStore) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".voices-", dir=path.parent) as tmp:
         staged = Path(tmp) / path.name
-        text = json.dumps({"version": 1, "voices": voices}, ensure_ascii=False, indent=2)
+        text = json.dumps({"voices": voices}, ensure_ascii=False, indent=2)
         staged.write_text(text + "\n", encoding="utf-8")
         staged.chmod(0o600)
         os.replace(staged, path)

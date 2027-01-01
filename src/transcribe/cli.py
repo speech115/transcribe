@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Local offline transcription CLI. Also: transcribe doctor | voice."""
 
 from __future__ import annotations
@@ -31,7 +30,7 @@ def _doctor() -> None:
         print(f"{name}={'ok' if where else 'missing'}")
     if not all(found.values()):
         raise RunError("preflight failed")
-    with tempfile.TemporaryDirectory(prefix="transcribe-doctor-") as tmp:
+    with tempfile.TemporaryDirectory() as tmp:
         silence = Path(tmp) / "silence.wav"
         run_cmd(
             ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc", "-t", "1", silence]
@@ -153,7 +152,3 @@ def main(argv: list[str] | None = None) -> int:
         print(f"transcribe: {exc}", file=sys.stderr)
         return 2
     return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

@@ -41,14 +41,14 @@ def fake_model(monkeypatch):
     fake = types.SimpleNamespace(rows=[], retried=[])
 
     def transcribe_file(path, **options):
-        if options["language"] == "ru-en":
+        if options["language"] in ("ru-en", "auto"):
             return fake.rows
         with wave.open(path, "rb") as wf:
             fake.retried.append(wf.getnframes() / wf.getframerate())
         return [_row(0.25, 0.5, "Ага.")]
 
     runtime = gigaam._Runtime(
-        mx=types.SimpleNamespace(clear_cache=lambda: None),
+        mx=None,
         gigaam=types.SimpleNamespace(transcribe_file=transcribe_file),
         model=None,
         tokenizer=None,
@@ -77,6 +77,14 @@ def test_english_replies_in_a_bilingual_call_are_kept(fake_model, write_wav):
     ]
     assert "Yeah." in [w["text"] for w in gigaam.transcribe(write_wav("call.wav"), "ru")]
     assert fake_model.retried == []
+
+
+def test_language_is_probed_on_short_clips(fake_model, monkeypatch, write_wav):
+    cut, clips = gigaam._cut, []
+    monkeypatch.setattr(gigaam, "_cut", lambda *args: (clips.append(args[3]), cut(*args)))
+    fake_model.rows = [_row(0.0, 5.0, RUSSIAN)]
+    assert gigaam.probe_language(write_wav("long.wav", [0] * 16000 * 60)) == "ru"
+    assert clips == [8 * 16000]
 
 
 def test_model_failure_is_a_run_error(monkeypatch, write_wav):
@@ -143,7 +151,7 @@ def test_missing_model_files_are_restored_without_touching_the_others(monkeypatc
     monkeypatch.setattr(gigaam, "_build_weights", lambda src, out, mx, nn: out.write_text("stock"))
 
     def restored():
-        gigaam._ensure_model_files(target, types.SimpleNamespace(clear_cache=lambda: None), None)
+        gigaam._ensure_model_files(target, None, None)
         return [(target / name).read_text() for name in gigaam.MODEL_FILES]
 
     assert restored() == ["stock"] * 3

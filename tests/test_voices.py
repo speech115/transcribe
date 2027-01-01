@@ -5,7 +5,7 @@ import pytest
 from conftest import words
 
 from transcribe import RunError, enroll
-from transcribe.artifacts import OutDir, Transcript, publish, render
+from transcribe.artifacts import Transcript, publish, render
 from transcribe.enroll import enroll_voice, scan_voices
 from transcribe.fluid import Diarization, _parse_diarization
 from transcribe.media import LocalFile, Media
@@ -50,12 +50,16 @@ def test_voice_samples_are_averaged_and_removed(tmp_path: Path):
     voice = load_voices(path)["Серёжа"]
     assert voice.samples == 2 and voice.vector == pytest.approx((0.707106, 0.707106), abs=1e-4)
     assert path.stat().st_mode & 0o777 == 0o600
+    assert add_voice(path, "Серёжа", [1.0, 0.0]) == 3
+    assert load_voices(path)["Серёжа"].vector == pytest.approx((0.863, 0.505), abs=1e-3)
+    with pytest.raises(RunError, match="некорректный вектор"):
+        add_voice(path, "Аня", [0.0, 0.0])
     remove_voice(path, "Серёжа")
     with pytest.raises(RunError, match="голос не найден"):
         remove_voice(path, "Серёжа")
 
 
-@pytest.mark.parametrize("text", ["{not json", "[]", '{"voices": {"A": {"embedding": []}}}'])
+@pytest.mark.parametrize("text", ["{not json", "[]", '{"voices": {"A": {}}}'])
 def test_corrupt_voice_file_is_a_run_error(tmp_path: Path, text: str):
     path = tmp_path / "bad.json"
     path.write_text(text, encoding="utf-8")
@@ -76,7 +80,13 @@ def test_speakers_are_numbered_by_first_appearance_and_near_identical_ones_merge
     tmp_path, embeddings, merge, speakers
 ):
     found = [
-        {"startTimeSeconds": -i, "endTimeSeconds": 1 - i, "speakerId": name, "embedding": vector}
+        {
+            "startTimeSeconds": -i,
+            "endTimeSeconds": 1 - i,
+            "speakerId": name,
+            "qualityScore": 1,
+            "embedding": vector,
+        }
         for i, (name, vector) in enumerate(embeddings.items(), 1 - len(embeddings))
     ]
     path = tmp_path / "reply.json"
@@ -85,12 +95,12 @@ def test_speakers_are_numbered_by_first_appearance_and_near_identical_ones_merge
 
 
 def _finished_transcript(folder):
-    spoken = words((0.0, 0.9, "S1: привет"), (1.0, 1.9, "S2"), (5.0, 5.9, "ответ"))
-    spans = (0.0, 2.0, "S1", 1.0), (1.4, 2.0, "S2", 0.5), (5.0, 6.0, "S2", 1.0)
+    spoken = words((0.0, 0.9, "S1: привет"), (1.0, 1.9, "S2"), (3725.0, 3725.9, "ответ"))
+    spans = (0.0, 2.0, "S1", 1.0), (1.4, 2.0, "S2", 0.5), (3725.0, 3726.0, "S2", 1.0)
     vectors = {"S1": (1.0, 0.0), "S2": (0.0, 1.0)}
     transcript = Transcript(spoken, "ru", Diarization(tuple(Segment(*s) for s in spans), vectors))
     media = Media("call", Path("a.wav"), 6.0)
-    publish(OutDir(folder), render(LocalFile(Path("call.wav")), media, transcript, ("srt", "vtt")))
+    publish(folder, render(LocalFile(Path("call.wav")), media, transcript, ("srt", "vtt")))
 
 
 def test_finished_transcript_shows_overlaps_and_gives_its_voices(tmp_path: Path):
@@ -99,6 +109,7 @@ def test_finished_transcript_shows_overlaps_and_gives_its_voices(tmp_path: Path)
     assert "· S1 (+S2)]** S1: привет S2" in (out / "transcript.md").read_text()
     assert (out / "transcript.srt").read_text().startswith("1\n00:00:00,000 --> 00:00:01,900\nS1: ")
     assert (out / "transcript.vtt").read_text().startswith("WEBVTT\n\n00:00:00.000 --> ")
+    assert "\n\n2\n01:02:05,000 --> 01:02:05,900\nS2: ответ" in (out / "transcript.srt").read_text()
     with pytest.raises(RunError, match="--speaker"):
         enroll_voice("Аня", str(out))
     assert enroll_voice("Аня", str(out), "S2") == ("S2", 1)
@@ -133,6 +144,18 @@ def test_saved_scan_without_segments_is_rejected_but_can_be_enrolled(tmp_path: P
     with pytest.raises(RunError, match="нет segments"):
         scan_voices(str(saved))
     assert enroll_voice("Аня", str(saved)) == ("S1", 1)
+
+
+@pytest.mark.parametrize(("speaker", "count"), [(None, 1), ("S1", "auto")])
+def test_one_voice_is_expected_when_no_speaker_is_named(monkeypatch, speaker, count):
+    asked = []
+
+    def diarize(path, speakers):
+        asked.append(speakers)
+        return Diarization(vectors={"S1": (1.0, 0.0)})
+
+    monkeypatch.setattr(enroll, "_diarize_media", diarize)
+    assert enroll_voice("Аня", "call.wav", speaker) == ("S1", 1) and asked == [count]
 
 
 def test_scan_of_silence_has_no_speakers(monkeypatch, tmp_path: Path):

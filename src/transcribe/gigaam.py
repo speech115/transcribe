@@ -31,7 +31,7 @@ LATIN_RETRY_MAX_S = 2.0
 PROBE_S = 8
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _Runtime:
     mx: Any
     gigaam: Any
@@ -40,7 +40,7 @@ class _Runtime:
     vad: Any
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _Phrase:
     start: float
     end: float
@@ -63,16 +63,14 @@ def transcribe(wav: Path, lang: str) -> tuple[Word, ...]:
         phrases = _recognize(rt, wav, hint, vad=rt.vad)
         if lang == "ru" and detect_language(" ".join(p.text for p in phrases)) == "ru":
             phrases = [q for p in phrases for q in _retry_as_russian(rt, wav, p)]
-        rt.mx.clear_cache()
     return tuple(sorted((w for p in phrases for w in p.words), key=lambda w: w["start"]))
 
 
 def probe_language(wav: Path) -> DetectedLang:
-    with _errors(), tempfile.TemporaryDirectory(prefix="gigaam-probe-") as tmp:
+    with _errors(), tempfile.TemporaryDirectory() as tmp:
         rt, clip = _runtime(), Path(tmp) / "probe.wav"
         _cut(wav, clip, _probe_offsets(wav), PROBE_S * RATE)
         phrases = _recognize(rt, clip, "auto")
-        rt.mx.clear_cache()
     return detect_language(" ".join(p.text for p in phrases))
 
 
@@ -107,7 +105,7 @@ def _retry_as_russian(rt: _Runtime, wav: Path, phrase: _Phrase) -> list[_Phrase]
     is_latin = re.search(r"[A-Za-z]", phrase.text) and not re.search(r"[А-Яа-яЁё]", phrase.text)
     if not is_latin or phrase.end - phrase.start > LATIN_RETRY_MAX_S:
         return [phrase]
-    with tempfile.TemporaryDirectory(prefix="gigaam-retry-") as tmp:
+    with tempfile.TemporaryDirectory() as tmp:
         clip, shift = Path(tmp) / "clip.wav", phrase.start
         _cut(wav, clip, [round(shift * RATE)], round((phrase.end - shift) * RATE))
         again = _recognize(rt, clip, "ru")
@@ -146,11 +144,9 @@ def _probe_offsets(wav: Path) -> list[int]:
         low, high = int(total * 0.05), int(total * 0.95) - RATE
         third = (high - low) // 3
         offsets: set[int] = set()
-        for i, quiet_default in enumerate((0.15, 0.5, 0.85)):
+        for i in range(3):
             loudest = max((low + i * third + j * (third // 6) for j in range(6)), key=energy)
-            is_quiet = energy(loudest) < 50**2 * RATE
-            second = round(total * quiet_default) if is_quiet else loudest
-            offsets.add(max(0, min(total - window, second + RATE // 2 - window // 2)))
+            offsets.add(max(0, min(total - window, loudest + RATE // 2 - window // 2)))
     return sorted(offsets)
 
 
@@ -196,7 +192,6 @@ def _ensure_model_files(target: Path, mx: Any, nn: Any) -> None:
             else:
                 shutil.copy2(src / path.name, staged)
             os.replace(staged, path)
-    mx.clear_cache()
 
 
 def _build_weights(src: Path, out: Path, mx: Any, nn: Any) -> None:
@@ -209,9 +204,8 @@ def _build_weights(src: Path, out: Path, mx: Any, nn: Any) -> None:
 
 def _quantize(model: Any, nn: Any) -> None:
     def fits(path: str, module: Any) -> bool:
-        width = module.weight.shape[-1] if isinstance(module, nn.Linear) else 0
         kept_exact = any(part in path for part in ("language", "head", "joint"))
-        return width >= 256 and width % 32 == 0 and not kept_exact
+        return isinstance(module, nn.Linear) and not kept_exact
 
     nn.quantize(model, group_size=32, bits=8, class_predicate=fits)
 

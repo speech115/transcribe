@@ -24,7 +24,7 @@ from .vocab import VocabEntry, apply_vocab
 from .voices import Voice, VoiceStore
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class OutRoot:
     """A new folder named after the source is created inside."""
 
@@ -34,7 +34,7 @@ class OutRoot:
 type Destination = OutDir | OutRoot
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class RunOptions:
     speakers: Speakers = "auto"
     lang: str = "auto"
@@ -43,7 +43,7 @@ class RunOptions:
     voices: VoiceStore = field(default_factory=dict[str, Voice])
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class RunResult:
     files: tuple[Path, ...]  # transcript.md comes first
     transcript: Transcript
@@ -88,28 +88,25 @@ def _check_destination(source: Source, dest: Destination) -> None:
             raise RunError("output would overwrite the source file")
 
 
-def _resolve(dest: Destination, title: str) -> OutDir:
+def _resolve(dest: Destination, title: str) -> Path:
     if isinstance(dest, OutDir):
-        return dest
+        return dest.path
     name = re.sub(r"\s+", " ", re.sub(r"[\x00-\x1f/:]+", " - ", title)).strip(" .-_")[:180]
     first = dest.path / (name or "transcript")
     numbered = (first.with_name(f"{first.name} ({i})") for i in count(2))
-    return OutDir(next(path for path in chain([first], numbered) if not path.exists()))
+    return next(path for path in chain([first], numbered) if not path.exists())
 
 
 def run(raw: str, dest: Destination, opts: RunOptions) -> RunResult:
     source = parse_source(raw)
     _check_destination(source, dest)
-    with tempfile.TemporaryDirectory(prefix="transcribe_") as tmp:
+    with tempfile.TemporaryDirectory() as tmp:
         _stage("Preparing audio…")
         media = prepare(source, Path(tmp))
         transcript = _transcribe(media.audio, opts)
     _stage("")
+    _check_destination(source, dest)  # another run may have written there meanwhile
     out = _resolve(dest, media.title)
-    details = {
-        "out_dir": str(out.path),
-        **({"vocab_terms": len(opts.vocab)} if opts.vocab else {}),
-    }
-    files = render(source, media, transcript, opts.formats, details)
+    files = render(source, media, transcript, opts.formats, len(opts.vocab))
     publish(out, files)
-    return RunResult(tuple(out.path / name for name in files), transcript, media.duration)
+    return RunResult(tuple(out / name for name in files), transcript, media.duration)

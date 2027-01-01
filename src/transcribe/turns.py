@@ -27,7 +27,7 @@ def _overlap(start: float, end: float, seg: Segment) -> float:
 def assign_speaker(word: Word, segments: Sequence[Segment]) -> str | None:
     """The best-quality speaker among those covering the word, else the nearest one."""
     shared = [(_overlap(word["start"], word["end"], seg), seg) for seg in segments]
-    needed = 0.35 * max(word["end"] - word["start"], 0.001)
+    needed = 0.35 * (word["end"] - word["start"])
     if covering := [(seg.quality, sec, seg.speaker) for sec, seg in shared if sec >= needed]:
         return max(covering, key=lambda item: item[:2])[2]
     seconds, nearest = max(shared, key=lambda item: item[0], default=(-math.inf, None))
@@ -35,8 +35,8 @@ def assign_speaker(word: Word, segments: Sequence[Segment]) -> str | None:
 
 
 def assign_speakers(words: Sequence[Word], segments: Sequence[Segment]) -> list[str | None]:
-    """Speakers of time-ordered words; only segments near a word are compared with it."""
-    waiting = sorted(segments, key=lambda seg: seg.start, reverse=True)
+    """Only segments near a word are compared with it."""
+    waiting = list(reversed(segments))
     near: list[Segment] = []
     speakers: list[str | None] = []
     for word in words:
@@ -74,7 +74,7 @@ def build_turns(
     max_chars: int = 600,
     max_duration: float = math.inf,
 ) -> list[Turn]:
-    """Join time-ordered words into turns."""
+    """Join words into turns. Words and segments are ordered by start."""
     turns: list[Turn] = []
     for word, speaker in zip(words, assign_speakers(words, segments), strict=True):
         text, turn = word["text"].strip(), turns[-1] if turns else None
@@ -91,8 +91,7 @@ def build_turns(
             turns.append(
                 {"speaker": speaker, "start": word["start"], "end": word["end"], "text": text}
             )
-    ordered = sorted(segments, key=lambda seg: seg.start)
     for turn in turns:
-        if over := dict.fromkeys(seg.speaker for seg in ordered if _talks_over(turn, seg)):
+        if over := dict.fromkeys(seg.speaker for seg in segments if _talks_over(turn, seg)):
             turn["overlap"] = list(over)
     return turns

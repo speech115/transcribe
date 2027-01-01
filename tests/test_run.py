@@ -1,11 +1,12 @@
 import json
+from pathlib import Path
 
 import pytest
 from conftest import words
 
 from transcribe import RunError, fluid, gigaam, media
 from transcribe import run as run_module
-from transcribe.artifacts import ARTIFACT_NAMES, OutDir, publish
+from transcribe.artifacts import ARTIFACT_NAMES, OutDir, Transcript, publish
 from transcribe.fluid import parse_speakers
 from transcribe.run import OutRoot, RunOptions, run
 from transcribe.vocab import VocabEntry
@@ -17,6 +18,7 @@ def _segment(speaker, start=0.0, end=1.0, embedding=()):
         "speakerId": speaker,
         "startTimeSeconds": start,
         "endTimeSeconds": end,
+        "qualityScore": 1.0,
         "embedding": list(embedding),
     }
 
@@ -65,9 +67,15 @@ def _load(folder, name="manifest.json"):
     return json.loads((folder / name).read_text(encoding="utf-8"))
 
 
-@pytest.mark.parametrize(("value", "flags"), [("auto", []), ("3", ["--num-speakers", "3"])])
-def test_speaker_count_reaches_the_diarizer(engines, call, tmp_path, value, flags):
-    run(call, OutDir(tmp_path / "out"), RunOptions(lang="ru", speakers=parse_speakers(value)))
+@pytest.mark.parametrize(
+    ("value", "flags", "speakers"), [("auto", [], 1), ("2", ["--num-speakers", "2"], 2)]
+)
+def test_same_voice_is_one_speaker_unless_their_number_is_given(
+    engines, call, tmp_path, value, flags, speakers
+):
+    engines.segments = [_segment("a", 0, 1, [1.0, 0.0]), _segment("b", 1, 2, [1.0, 0.1])]
+    opts = RunOptions(lang="ru", speakers=parse_speakers(value))
+    assert run(call, OutDir(tmp_path / "out"), opts).transcript.speakers == speakers
     after_units = engines.diarizer_args.index("ane") + 1
     assert engines.diarizer_args[after_units:-1] == flags
 
@@ -116,10 +124,28 @@ def test_vocabulary_and_saved_voices_are_applied(engines, call, tmp_path):
         voices={"Серёжа": Voice((1.0, 0.0), 1)},
     )
     run(call, OutDir(tmp_path / "out"), opts)
-    manifest = _load(tmp_path / "out")
-    assert manifest["vocab_terms"] == 1 and list(manifest["speaker_embeddings"]) == ["Серёжа"]
-    data = _load(tmp_path / "out", "transcript.json")
-    assert [w["text"] for w in data["words"]] == ["GBrain,", "да"]
+    manifest, data = _load(tmp_path / "out"), _load(tmp_path / "out", "transcript.json")
+    meta = {
+        "source": "call.m4a",
+        "source_path": str(Path(call).resolve()),
+        "duration": 1.0,
+        "speakers": 1,
+        "language": "ru",
+        "engine": "gigaam-mlx-multilingual_v2",
+        "generated": manifest["generated"],
+        "subtitle_formats": [],
+    }
+    assert data == meta | {
+        "turns": [{"speaker": "Серёжа", "start": 0.0, "end": 0.9, "text": "GBrain, да"}],
+        "words": list(words((0.0, 0.4, "GBrain,"), (0.5, 0.9, "да"))),
+    }
+    assert manifest == meta | {
+        "words": 2,
+        "turns": 1,
+        "diarization": {"requested": True, "status": "success", "fallback": None, "error": None},
+        "speaker_embeddings": {"Серёжа": [0.99873, 0.05044]},
+        "vocab_terms": 1,
+    }
 
 
 def test_new_folder_and_frontmatter_are_named_after_the_source(engines, tmp_path):
@@ -131,7 +157,7 @@ def test_new_folder_and_frontmatter_are_named_after_the_source(engines, tmp_path
     assert [path.parent.name for path in files] == [name, f"{name} (2)"]
     line = files[0].read_text().splitlines()[1]
     assert json.loads(line.removeprefix("source: ")) == source.name
-    assert run_module._resolve(OutRoot(tmp_path), "///").path.name == "transcript"
+    assert run_module._resolve(OutRoot(tmp_path), "///").name == "transcript"
 
 
 @pytest.mark.parametrize("artifact", ARTIFACT_NAMES)
@@ -144,6 +170,22 @@ def test_existing_artifact_is_replaced_only_on_request(engines, call, tmp_path, 
     assert (out / artifact).read_text() == "old"
     result = run(call, OutDir(out, overwrite=True), opts)
     assert set(out.iterdir()) == set(result.files)
+
+
+def test_output_that_is_a_file_is_refused_before_the_work(call):
+    with pytest.raises(RunError, match="not a directory"):
+        run(call, OutDir(Path(call)), RunOptions())
+
+
+def test_files_that_appeared_during_the_run_are_kept(engines, call, tmp_path, monkeypatch):
+    def transcribe(audio, opts):
+        (tmp_path / "transcript.md").write_text("other run")
+        return Transcript(words((0.0, 1.0, "да")), "ru", None)
+
+    monkeypatch.setattr(run_module, "_transcribe", transcribe)
+    with pytest.raises(RunError, match="already exists"):
+        run(call, OutDir(tmp_path), RunOptions())
+    assert (tmp_path / "transcript.md").read_text() == "other run"
 
 
 def test_source_is_never_overwritten(tmp_path):
@@ -161,7 +203,7 @@ def test_publishing_leaves_everything_else_in_the_folder_alone(tmp_path):
     (out / "transcript.srt").write_text("old")
     original.write_text("original")
     (out / "transcript.md").symlink_to(original)
-    publish(OutDir(out, overwrite=True), {"transcript.md": "new", "manifest.json": "{}"})
+    publish(out, {"transcript.md": "new", "manifest.json": "{}"})
     assert (out / "transcript.md").read_text() == "new" and original.read_text() == "original"
     assert (out / "notes/transcript.md").read_text() == "unrelated"
     assert {path.name for path in out.iterdir()} == {"transcript.md", "manifest.json", "notes"}
