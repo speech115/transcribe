@@ -2,6 +2,7 @@
 
 import json
 import re
+import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -40,9 +41,13 @@ def run(source: str, out: Path | None, root: Path, opts: Options) -> tuple[list[
     """Written files, transcript.md first, and a summary line."""
     if out:
         _claim(out)
-    with tempfile.TemporaryDirectory() as tmp:
-        media = prepare(source, Path(tmp))
-        found = _transcribe(media.audio, opts)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            _stage("Готовлю звук…")
+            media = prepare(source, Path(tmp))
+            found = _transcribe(media.audio, opts)
+    finally:
+        _stage("")
     out = out or _new_folder(root, media.title)
     _claim(out)  # another run may have written there meanwhile
     speakers = max(len({seg.speaker for seg in found.diar.segments}), 1)
@@ -75,6 +80,13 @@ def run(source: str, out: Path | None, root: Path, opts: Options) -> tuple[list[
     return [out / name for name in files], summary
 
 
+def _stage(text: str) -> None:
+    """Show the current step on one terminal line, replacing the previous one."""
+    if sys.stderr.isatty():
+        sys.stderr.write(f"\r\033[K{text}")
+        sys.stderr.flush()
+
+
 def _claim(out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
     if any((out / name).exists() for name in ARTIFACT_NAMES):
@@ -94,6 +106,7 @@ def _transcribe(wav: Path, opts: Options) -> Transcript:
         job = (
             pool.submit(fluid.diarize, wav, opts.speakers, opts.voices) if wants_speakers else None
         )
+        _stage("Распознаю речь…")
         try:
             words, lang = gigaam.transcribe(wav, opts.lang)
         except Exception as exc:
@@ -101,6 +114,7 @@ def _transcribe(wav: Path, opts: Options) -> Transcript:
         if not words:
             raise RunError("ASR вернул пустой результат")
         found = Transcript(apply_vocab(words, opts.vocab), lang)
+        _stage("Определяю, кто говорит…" if job else "")
         try:
             return found._replace(diar=job.result()) if job else found
         except RunError as exc:  # a transcript without speakers is still useful
@@ -124,7 +138,8 @@ def _markdown(info: Mapping[str, object], turns: Sequence[Turn]) -> str:
     paragraphs = ["\n".join(header)]
     for turn in turns:
         who = f" · {turn['speaker']}" if info["speakers"] != 1 and turn["speaker"] else ""
-        paragraphs.append(f"**[{_clock(turn['start'])}{who}]** {turn['text']}")
+        over = f" (+{', '.join(turn['overlap'])})" if who and "overlap" in turn else ""
+        paragraphs.append(f"**[{_clock(turn['start'])}{who}{over}]** {turn['text']}")
     return "\n\n".join(paragraphs) + "\n"
 
 

@@ -12,7 +12,7 @@ from .fluid import enroll_voice, scan_voices
 from .media import run_cmd
 from .run import Options, run
 from .vocab import load_vocab
-from .voices import load_voices
+from .voices import load_voices, remove_voice
 
 
 def _doctor() -> None:
@@ -36,12 +36,17 @@ def _voice(argv: list[str]) -> None:
     add.add_argument("--speaker")
     scan = actions.add_parser("scan", help="JSON: кто говорит в записи, без расшифровки")
     scan.add_argument("source")
+    actions.add_parser("remove", help="забыть голос").add_argument("name")
     args = parser.parse_args(argv)
-    if args.action == "scan":
-        print(json.dumps(scan_voices(args.source), ensure_ascii=False))
-    else:
-        label, samples = enroll_voice(args.name, args.source, args.speaker)
-        print(f"{args.name} <- {label} ({samples} sample(s))")
+    match args.action:
+        case "scan":
+            print(json.dumps(scan_voices(args.source), ensure_ascii=False))
+        case "remove":
+            remove_voice(args.name)
+            print(f"removed: {args.name}")
+        case _:
+            label, samples = enroll_voice(args.name, args.source, args.speaker)
+            print(f"{args.name} <- {label} ({samples} sample(s))")
 
 
 def _speakers(value: str) -> str:
