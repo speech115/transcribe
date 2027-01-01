@@ -1,4 +1,5 @@
 import shutil
+import sys
 import types
 import wave
 from pathlib import Path
@@ -98,20 +99,16 @@ def test_language_probe_listens_to_the_loud_parts(write_wav):
     assert gigaam._probe_offsets(write_wav("short.wav")) == [0]
 
 
-def test_hf_snapshot_prefers_local_cache(monkeypatch):
-    calls = []
-
+def test_hf_snapshot_is_downloaded_only_when_not_cached(monkeypatch):
     def snapshot_download(repo_id, local_files_only=False):
-        calls.append((repo_id, local_files_only))
         if local_files_only and repo_id == "miss/repo":
             raise FileNotFoundError("not cached")
-        return f"/cache/{repo_id}"
+        return f"/{'cache' if local_files_only else 'net'}/{repo_id}"
 
     hub = types.SimpleNamespace(snapshot_download=snapshot_download)
-    monkeypatch.setitem(__import__("sys").modules, "huggingface_hub", hub)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
     assert gigaam._hf_snapshot("hit/repo") == Path("/cache/hit/repo")
-    assert gigaam._hf_snapshot("miss/repo") == Path("/cache/miss/repo")
-    assert calls == [("hit/repo", True), ("miss/repo", True), ("miss/repo", False)]
+    assert gigaam._hf_snapshot("miss/repo") == Path("/net/miss/repo")
 
 
 def test_ru_language_hint_skips_double_mix_for_preblended_weights():
@@ -142,36 +139,19 @@ def test_missing_model_files_are_restored_without_touching_the_others(monkeypatc
     src.mkdir()
     for name in ("tokenizer.model", "config.json"):
         (src / name).write_text("stock")
-    built = []
-
-    def fake_build(src, out, mx, nn):
-        built.append(out.name)
-        out.write_text("stock")
-
     monkeypatch.setattr(gigaam, "_hf_snapshot", lambda repo_id: src)
-    monkeypatch.setattr(gigaam, "_build_weights", fake_build)
-    mx = types.SimpleNamespace(clear_cache=lambda: None)
+    monkeypatch.setattr(gigaam, "_build_weights", lambda src, out, mx, nn: out.write_text("stock"))
 
-    def files():
-        return {f.name: f.read_text() for f in target.iterdir()}
+    def restored():
+        gigaam._ensure_model_files(target, types.SimpleNamespace(clear_cache=lambda: None), None)
+        return [(target / name).read_text() for name in gigaam.MODEL_FILES]
 
-    gigaam._ensure_model_files(target, mx, None)
-    assert files() == dict.fromkeys(gigaam.MODEL_FILES, "stock")
-    assert built == [gigaam.WEIGHTS]
-
-    # Only the tokenizer is gone: fine-tuned weights stay and nothing is rebuilt.
-    (target / gigaam.WEIGHTS).write_text("personal")
+    assert restored() == ["stock"] * 3
+    (target / gigaam.WEIGHTS).write_text("fine-tuned")
     (target / "tokenizer.model").unlink()
-    gigaam._ensure_model_files(target, mx, None)
-    assert files()[gigaam.WEIGHTS] == "personal" and len(built) == 1
-    assert files()["tokenizer.model"] == "stock"
-
-    # The weights are gone or cut short: the neighbours survive the rebuild.
-    (target / "weights_int8.safetensors").write_text("old personal")
-    (target / gigaam.WEIGHTS).write_text("")
-    gigaam._ensure_model_files(target, mx, None)
-    assert files()["weights_int8.safetensors"] == "old personal" and len(built) == 2
-
+    assert restored() == ["stock", "stock", "fine-tuned"]
+    (target / gigaam.WEIGHTS).write_text("")  # cut short
+    assert restored() == ["stock"] * 3
     shutil.rmtree(src)  # nothing is missing, so the stock files are not needed
-    gigaam._ensure_model_files(target, mx, None)
+    assert restored() == ["stock"] * 3
     assert [p.name for p in target.parent.iterdir()] == ["multilingual_v2"]

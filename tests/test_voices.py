@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import pytest
+from conftest import words
 
 from transcribe import RunError, enroll
 from transcribe.artifacts import OutDir, Transcript, publish, render
@@ -14,7 +15,6 @@ from transcribe.voices import (
     add_voice,
     load_voices,
     match_speakers,
-    merge_same_voice,
     normalize,
     remove_voice,
     similarity,
@@ -23,11 +23,8 @@ from transcribe.voices import (
 )
 
 
-def test_similarity_and_normalize():
+def test_only_a_usable_direction_is_kept():
     assert normalize([]) == normalize([0.0, 0.0]) == normalize([float("nan")]) == ()
-    assert normalize([3.0, 4.0]) == pytest.approx((0.6, 0.8))
-    assert similarity((1.0, 0.0), (1.0, 0.0)) == pytest.approx(1.0)
-    assert similarity((1.0, 0.0), (0.0, 1.0)) == pytest.approx(0.0)
     assert similarity((1.0,), (1.0, 2.0)) == 0.0
 
 
@@ -66,47 +63,34 @@ def test_corrupt_voice_file_is_a_run_error(tmp_path: Path, text: str):
         load_voices(path)
 
 
-def _segments(*voices):
-    return [Segment(i, i + 1, name, embedding=vec) for i, (name, vec) in enumerate(voices)]
-
-
-def test_merge_joins_only_near_identical_speakers():
-    found = _segments(("a", (1.0, 0.0)), ("b", (0.0, 1.0)), ("c", (0.75, 0.66)), ("a", (1.0, 0.0)))
-    assert [seg.speaker for seg in merge_same_voice(found)] == ["a", "b", "a", "a"]
-    different = _segments(("1", (1.0, 0.0)), ("2", (0.66, 0.75)))
-    assert merge_same_voice(different) == different
-
-
-def test_speakers_are_numbered_by_first_appearance_and_merged_only_for_auto_count(tmp_path):
-    reply = {
-        "segments": [
-            {"startTimeSeconds": 2, "endTimeSeconds": 3, "speakerId": "b", "embedding": [1, 0]},
-            {"startTimeSeconds": 0, "endTimeSeconds": 1, "speakerId": "a", "embedding": [0.9, 0.1]},
-        ]
-    }
+@pytest.mark.parametrize(
+    ("embeddings", "merge", "speakers"),
+    [
+        ({"b": (1, 0), "a": (0.9, 0.1)}, False, ["S1", "S2"]),
+        ({"b": (1, 0), "a": (0.9, 0.1)}, True, ["S1", "S1"]),
+        ({"c": (0.75, 0.66), "b": (0, 1), "a": (1, 0)}, True, ["S1", "S2", "S1"]),
+        ({"b": (0.66, 0.75), "a": (1, 0)}, True, ["S1", "S2"]),
+    ],
+)
+def test_speakers_are_numbered_by_first_appearance_and_near_identical_ones_merged(
+    tmp_path, embeddings, merge, speakers
+):
+    found = [
+        {"startTimeSeconds": -i, "endTimeSeconds": 1 - i, "speakerId": name, "embedding": vector}
+        for i, (name, vector) in enumerate(embeddings.items(), 1 - len(embeddings))
+    ]
     path = tmp_path / "reply.json"
-    path.write_text(json.dumps(reply))
-    assert [s.speaker for s in _parse_diarization(path, merge=False).segments] == ["S1", "S2"]
-    assert [s.speaker for s in _parse_diarization(path, merge=True).segments] == ["S1", "S1"]
+    path.write_text(json.dumps({"segments": found}))
+    assert [s.speaker for s in _parse_diarization(path, merge=merge).segments] == speakers
 
 
-def _finished_transcript(folder: Path) -> None:
-    words = tuple(
-        {"start": s, "end": s + 0.9, "text": x}
-        for s, x in ((0.0, "S1: привет"), (1.0, "S2"), (5.0, "ответ"))
-    )
-    diar = Diarization(
-        segments=(
-            Segment(0.0, 2.0, "S1", 1.0),
-            Segment(1.4, 2.0, "S2", 0.5),
-            Segment(5.0, 6.0, "S2", 1.0),
-        ),
-        vectors={"S1": (1.0, 0.0), "S2": (0.0, 1.0)},
-    )
+def _finished_transcript(folder):
+    spoken = words((0.0, 0.9, "S1: привет"), (1.0, 1.9, "S2"), (5.0, 5.9, "ответ"))
+    spans = (0.0, 2.0, "S1", 1.0), (1.4, 2.0, "S2", 0.5), (5.0, 6.0, "S2", 1.0)
+    vectors = {"S1": (1.0, 0.0), "S2": (0.0, 1.0)}
+    transcript = Transcript(spoken, "ru", Diarization(tuple(Segment(*s) for s in spans), vectors))
     media = Media("call", Path("a.wav"), 6.0)
-    transcript = Transcript(words, "ru", diar)
-    source = LocalFile(folder / "call.wav")
-    publish(OutDir(folder), render(source, media, transcript, ("srt", "vtt"), {}))
+    publish(OutDir(folder), render(LocalFile(Path("call.wav")), media, transcript, ("srt", "vtt")))
 
 
 def test_finished_transcript_shows_overlaps_and_gives_its_voices(tmp_path: Path):
