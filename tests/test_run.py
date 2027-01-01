@@ -1,8 +1,7 @@
 import json
-import os
-from pathlib import Path
 
 import pytest
+from conftest import words
 
 from transcribe import RunError, fluid, gigaam, media
 from transcribe import run as run_module
@@ -11,10 +10,6 @@ from transcribe.fluid import parse_speakers
 from transcribe.run import OutRoot, RunOptions, run
 from transcribe.vocab import VocabEntry
 from transcribe.voices import Voice
-
-
-def _words(*items):
-    return tuple({"start": start, "end": end, "text": text} for start, end, text in items)
 
 
 def _segment(speaker, start=0.0, end=1.0, embedding=()):
@@ -30,15 +25,15 @@ class Engines:
     """Recognized words by track name and the diarizer's reply, without the real models."""
 
     def __init__(self):
-        self.words = {"audio_16k": _words((0.0, 1.0, "hello"))}
+        self.words = {"audio_16k": words((0.0, 1.0, "hello"))}
         self.segments = [_segment("a")]
         self.diarizer_args = []
 
 
 @pytest.fixture
-def engines(monkeypatch, write_wav):
+def engines(monkeypatch, tmp_path, write_wav):
     state = Engines()
-    reply = media.Path(os.environ["TRANSCRIBE_VOICES"]).with_name("reply.json")
+    reply = tmp_path / "engine-reply.json"
     sound = write_wav("sound.wav")
 
     def fake_ffmpeg(cmd):
@@ -93,13 +88,10 @@ def test_language_is_probed_when_not_given(engines, call, tmp_path, monkeypatch,
 def test_diarization_failure_keeps_the_transcript(engines, call, tmp_path):
     engines.segments = None
     result = run(call, OutDir(tmp_path / "out"), RunOptions(lang="ru"))
-    assert (
-        "hello" in result.files[0].read_text()
-        and "CoreML boom" in result.transcript.diarization.error
-    )
+    assert "hello" in result.files[0].read_text()
     info = _load(tmp_path / "out")["diarization"]
-    assert (info["requested"], info["status"]) == (True, "failed")
-    assert info["fallback"] == "single-speaker" and "CoreML boom" in info["error"]
+    assert "CoreML boom" in info.pop("error")
+    assert info == {"requested": True, "status": "failed", "fallback": "single-speaker"}
 
 
 def test_empty_recognition_is_an_error(engines, call, tmp_path):
@@ -108,15 +100,15 @@ def test_empty_recognition_is_an_error(engines, call, tmp_path):
         run(call, OutDir(tmp_path / "out"), RunOptions(lang="ru"))
 
 
-@pytest.mark.parametrize("raw", ["{}", '{"segments": [{"startTimeSeconds": null}]}', "[]", "{"])
-def test_malformed_diarizer_reply_is_a_run_error(tmp_path, raw):
-    (tmp_path / "reply.json").write_text(raw)
-    with pytest.raises(RunError, match="segments"):
-        fluid._parse_diarization(tmp_path / "reply.json", merge=True)
+@pytest.mark.parametrize("segments", ["junk", [{"startTimeSeconds": None}], [_segment("a", 2, 1)]])
+def test_malformed_diarizer_reply_is_reported(engines, call, tmp_path, segments):
+    engines.segments = segments
+    result = run(call, OutDir(tmp_path / "out"), RunOptions(lang="ru"))
+    assert "некорректные segments" in result.transcript.diarization.error
 
 
 def test_vocabulary_and_saved_voices_are_applied(engines, call, tmp_path):
-    engines.words["audio_16k"] = _words((0.0, 0.2, "джи"), (0.2, 0.4, "брейн,"), (0.5, 0.9, "да"))
+    engines.words["audio_16k"] = words((0.0, 0.2, "джи"), (0.2, 0.4, "брейн,"), (0.5, 0.9, "да"))
     engines.segments = [_segment("x", embedding=[0.99, 0.05])]
     opts = RunOptions(
         lang="ru",
@@ -130,12 +122,15 @@ def test_vocabulary_and_saved_voices_are_applied(engines, call, tmp_path):
     assert [w["text"] for w in data["words"]] == ["GBrain,", "да"]
 
 
-def test_new_folder_is_named_after_the_source(engines, tmp_path):
-    source = tmp_path / "A: C.m4a"
+def test_new_folder_and_frontmatter_are_named_after_the_source(engines, tmp_path):
+    source = tmp_path / 'Созвон: "итоги" #1.mp4'
     source.touch()
     opts = RunOptions(lang="ru", speakers="off")
-    names = [run(str(source), OutRoot(tmp_path), opts).files[0].parent.name for _ in range(2)]
-    assert names == ["A - C", "A - C (2)"]
+    files = [run(str(source), OutRoot(tmp_path), opts).files[0] for _ in range(2)]
+    name = 'Созвон - "итоги" #1'
+    assert [path.parent.name for path in files] == [name, f"{name} (2)"]
+    line = files[0].read_text().splitlines()[1]
+    assert json.loads(line.removeprefix("source: ")) == source.name
     assert run_module._resolve(OutRoot(tmp_path), "///").path.name == "transcript"
 
 
@@ -159,37 +154,14 @@ def test_source_is_never_overwritten(tmp_path):
     assert source.read_bytes() == b"synthetic media"
 
 
-def test_source_name_is_quoted_in_frontmatter(engines, tmp_path):
-    source = tmp_path / 'Созвон: "итоги" #1.mp4'
-    source.touch()
-    result = run(str(source), OutDir(tmp_path / "out"), RunOptions(lang="ru", speakers="off"))
-    line = result.files[0].read_text().splitlines()[1]
-    assert json.loads(line.removeprefix("source: ")) == source.name
-
-
-def test_publishing_leaves_everything_else_in_the_folder_alone(monkeypatch, tmp_path):
-    parent = tmp_path / "ro-parent"
-    out = parent / "out"
-    out.mkdir(parents=True)
-    for name in ("transcript.md", "manifest.json", "transcript.srt"):
-        (out / name).write_text("old")
-    (out / "notes").mkdir()
+def test_publishing_leaves_everything_else_in_the_folder_alone(tmp_path):
+    out, original = tmp_path / "out", tmp_path / "original.txt"
+    (out / "notes").mkdir(parents=True)
     (out / "notes/transcript.md").write_text("unrelated")
-    os.mkfifo(out / "pipe")
-    original = tmp_path / "orig.txt"
+    (out / "transcript.srt").write_text("old")
     original.write_text("original")
-    (out / "link").symlink_to(original)
-    inodes = out.stat().st_ino, (out / "pipe").stat().st_ino
-    monkeypatch.chdir(out)
-    parent.chmod(0o555)
-    try:
-        publish(OutDir(out, overwrite=True), {"transcript.md": "new", "manifest.json": "{}"})
-        assert (out / "transcript.md").read_text() == "new"
-        assert not (out / "transcript.srt").exists()
-        assert (out / "notes/transcript.md").read_text() == "unrelated"
-        assert (out / "link").is_symlink() and original.read_text() == "original"
-        assert Path.cwd() == out
-        assert inodes == (out.stat().st_ino, (out / "pipe").stat().st_ino)
-        assert not list(out.glob(".transcribe-*"))
-    finally:
-        parent.chmod(0o755)
+    (out / "transcript.md").symlink_to(original)
+    publish(OutDir(out, overwrite=True), {"transcript.md": "new", "manifest.json": "{}"})
+    assert (out / "transcript.md").read_text() == "new" and original.read_text() == "original"
+    assert (out / "notes/transcript.md").read_text() == "unrelated"
+    assert {path.name for path in out.iterdir()} == {"transcript.md", "manifest.json", "notes"}

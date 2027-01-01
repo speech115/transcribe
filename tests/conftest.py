@@ -1,15 +1,15 @@
 import wave
 from array import array
-from collections.abc import Callable, Sequence
-from pathlib import Path
 
 import pytest
 
-type WriteWav = Callable[..., Path]
+
+def words(*items):
+    return tuple({"start": start, "end": end, "text": text} for start, end, text in items)
 
 
 @pytest.fixture(autouse=True)
-def voices_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+def voices_file(monkeypatch, tmp_path):
     """Keep the developer's own vocabulary and voiceprints out of the tests."""
     monkeypatch.setenv("TRANSCRIBE_VOCAB", str(tmp_path / "no-vocab.txt"))
     monkeypatch.setenv("TRANSCRIBE_VOICES", str(tmp_path / "voices.json"))
@@ -17,8 +17,8 @@ def voices_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def write_wav(tmp_path: Path) -> WriteWav:
-    def write(name: str, *channels: Sequence[int], rate: int = 16000) -> Path:
+def write_wav(tmp_path):
+    def write(name, *channels, rate=16000):
         """One second of silence when no channels are given."""
         columns = channels or ([0] * rate,)
         frames = array("h", [sample for frame in zip(*columns, strict=True) for sample in frame])

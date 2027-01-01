@@ -79,47 +79,41 @@ def test_default_output_root(monkeypatch, tmp_path):
     assert cli.default_out_root() == tmp_path / "EnvRoot"
 
 
-@pytest.fixture
-def healthy(monkeypatch):
-    monkeypatch.setattr("shutil.which", lambda name: "/synthetic/tool")
-    monkeypatch.setattr("importlib.util.find_spec", lambda name: name)
-    monkeypatch.setattr(cli, "run_cmd", lambda cmd: Path(cmd[-1]).touch())
-
-
 @pytest.mark.parametrize(
-    ("error", "code"),
+    ("installed", "error", "code"),
     [
-        (None, 0),
-        ("FluidAudio: Failed to process audio file (offline mode): noSpeechDetected", 0),
-        ("CoreML: permission denied", 2),
+        (True, None, 0),
+        (True, "FluidAudio: Failed to process audio file (offline mode): noSpeechDetected", 0),
+        (True, "CoreML: permission denied", 2),
+        (False, None, 2),
     ],
 )
-def test_doctor_runs_the_diarizer(healthy, monkeypatch, capsys, error, code):
+def test_doctor(monkeypatch, capsys, installed, error, code):
     def diarize(*args):
         if error:
             raise RunError(error)
         return Diarization()
 
+    monkeypatch.setattr("shutil.which", lambda name: "/synthetic/tool")
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: name if installed else None)
+    monkeypatch.setattr(cli, "run_cmd", lambda cmd: Path(cmd[-1]).touch())
     monkeypatch.setattr(enroll, "_diarize_media", diarize)
     assert cli.main(["doctor"]) == code
     out, err = capsys.readouterr()
-    assert "gigaam_mlx=ok" in out and ("diarization=ok" in out) == (code == 0)
-    assert code == 0 or error in err
-
-
-def test_doctor_fails_when_gigaam_is_missing(healthy, monkeypatch, capsys):
-    monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
-    assert cli.main(["doctor"]) == 2
-    assert "gigaam_mlx=missing" in capsys.readouterr().out
+    assert f"gigaam_mlx={'ok' if installed else 'missing'}" in out
+    assert ("diarization=ok" in out) == (code == 0)
+    assert not (code and error) or error in err
 
 
 def test_voice_commands(monkeypatch, capsys, voices_file):
+    def voice(*argv):
+        return cli.main(["voice", *argv]), capsys.readouterr().out
+
     monkeypatch.setattr(cli, "enroll_voice", lambda *args: ("S1", 1))
-    assert cli.main(["voice", "add", "Серёжа", "call", "--speaker", "S1"]) == 0
-    assert "Серёжа <- S1 (1 sample(s))" in capsys.readouterr().out
+    monkeypatch.setattr(cli, "scan_voices", lambda source: {"speakers": {"Серёжа": source}})
+    assert voice("add", "Серёжа", "call", "--speaker", "S1") == (0, "Серёжа <- S1 (1 sample(s))\n")
+    assert voice("scan", "call") == (0, '{"speakers": {"Серёжа": "call"}}\n')
     add_voice(voices_file, "Серёжа", [1.0, 0.0])
-    assert cli.main(["voice", "list"]) == 0
-    assert "Серёжа\t1" in capsys.readouterr().out
-    assert cli.main(["voice", "remove", "Серёжа"]) == 0
-    assert "removed: Серёжа" in capsys.readouterr().out
-    assert cli.main(["voice", "remove", "Серёжа"]) == 2
+    assert voice("list") == (0, "Серёжа\t1\n")
+    assert voice("remove", "Серёжа") == (0, "removed: Серёжа\n")
+    assert voice("remove", "Серёжа") == (2, "")

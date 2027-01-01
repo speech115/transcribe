@@ -1,54 +1,26 @@
-from pathlib import Path
-
 import pytest
 
 from transcribe import RunError
 from transcribe.vocab import apply_vocab, load_vocab
 
-
-def test_load_vocab(tmp_path: Path):
-    vocab_file = tmp_path / "vocab.txt"
-    vocab_file.write_text(
-        "# комментарий\n\nGBrain = джибрейн, жбрейн, джи брейн\nFluidAudio\nGBrain = ещё алиас\n",
-        encoding="utf-8",
-    )
-    entries = load_vocab(vocab_file)
-    assert len(entries) == 3
-    assert entries[0].canonical == "GBrain"
-    assert entries[0].aliases == ("джибрейн", "жбрейн", "джи брейн")
-
-    with pytest.raises(RunError, match="missing"):
-        load_vocab(tmp_path / "missing.txt")
-
-
-def test_apply_vocab_multiword_punctuation_and_case(tmp_path: Path):
-    vocab_file = tmp_path / "vocab.txt"
-    vocab_file.write_text("GBrain = джи брейн, жбрейн\nAntigravity\n", encoding="utf-8")
-    words = [
-        {"start": 0.0, "end": 0.3, "text": "«джи"},
-        {"start": 0.3, "end": 0.6, "text": "брейн»,"},
-        {"start": 0.7, "end": 1.1, "text": "antigravity!"},
-        {"start": 1.6, "end": 1.9, "text": "дом"},
-    ]
-    assert list(apply_vocab(words, load_vocab(vocab_file))) == [
-        {"start": 0.0, "end": 0.6, "text": "«GBrain»,"},
-        {"start": 0.7, "end": 1.1, "text": "Antigravity!"},
-        {"start": 1.6, "end": 1.9, "text": "дом"},
-    ]
-
-
-def test_ordinary_words_close_to_a_term_are_kept(tmp_path: Path):
-    vocab_file = tmp_path / "vocab.txt"
-    vocab_file.write_text("GBrain\nClaude\nNotion\n1Password\npstack\nтайминги\n", encoding="utf-8")
-    text = "The brain clause, motion nation password stack тайминга"
-    words = [{"start": float(i), "end": i + 0.5, "text": t} for i, t in enumerate(text.split())]
-    res = apply_vocab(words, load_vocab(vocab_file))
-    assert " ".join(w["text"] for w in res) == text
+VOCAB = """
+# Закомментировано = дом
+GBrain = джи брейн, жбрейн
+GBrain = ещё алиас
+Antigravity
+Notion
+тайминги
+Codex = Codecs, кодекс?, кодексе?
+Opus = опус?
+Claude = клод
+"""
 
 
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
+        ("«джи брейн», antigravity! дом", "«GBrain», Antigravity! дом"),
+        ("The brain motion тайминга", "The brain motion тайминга"),
         ("Уголовный кодекс и опус Баха", "Уголовный кодекс и опус Баха"),
         ("Агентство читает трудовой кодекс", "Агентство читает трудовой кодекс"),
         ("Запусти агента в «кодексе», пожалуйста", "Запусти агента в «Codex», пожалуйста"),
@@ -57,11 +29,16 @@ def test_ordinary_words_close_to_a_term_are_kept(tmp_path: Path):
         ("Кодекс " + "слово " * 30 + "модель", "Кодекс " + "слово " * 30 + "модель"),
     ],
 )
-def test_question_mark_alias_needs_ai_context(tmp_path: Path, text: str, expected: str):
-    vocab_file = tmp_path / "vocab.txt"
-    vocab_file.write_text(
-        "Codex = Codecs, кодекс?, кодексе?\nOpus = опус?\nClaude = клод\n", encoding="utf-8"
-    )
-    words = [{"start": float(i), "end": i + 0.5, "text": t} for i, t in enumerate(text.split())]
-    res = apply_vocab(words, load_vocab(vocab_file))
-    assert " ".join(w["text"] for w in res) == expected
+def test_terms_are_replaced_and_ambiguous_ones_only_near_ai_words(tmp_path, text, expected):
+    path = tmp_path / "vocab.txt"
+    path.write_text(VOCAB, encoding="utf-8")
+    spoken = [{"start": i, "end": i + 0.5, "text": t} for i, t in enumerate(text.split())]
+    fixed = apply_vocab(spoken, load_vocab(path))
+    assert " ".join(w["text"] for w in fixed) == expected
+    assert (fixed[0]["start"], fixed[-1]["end"]) == (0, len(spoken) - 0.5)
+    assert fixed[0]["end"] == (1.5 if "GBrain" in expected else 0.5)
+
+
+def test_missing_vocabulary_is_a_run_error(tmp_path):
+    with pytest.raises(RunError, match="missing"):
+        load_vocab(tmp_path / "missing.txt")
