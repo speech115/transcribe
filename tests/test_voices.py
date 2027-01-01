@@ -143,6 +143,14 @@ def test_scan_names_known_voices_and_saved_scan_can_be_enrolled(monkeypatch, tmp
     assert again["known_voices"] == ["Аня", "Серёжа"]
 
 
+def test_saved_scan_without_segments_is_rejected_but_can_be_enrolled(tmp_path: Path):
+    saved = tmp_path / "scan.json"
+    saved.write_text('{"speaker_embeddings": {"S1": [1.0, 0.0]}}')
+    with pytest.raises(RunError, match="нет segments"):
+        scan_voices(str(saved))
+    assert enroll_voice("Аня", str(saved)) == ("S1", 1)
+
+
 def test_scan_of_silence_has_no_speakers(monkeypatch, tmp_path: Path):
     def silent(*_):
         raise RunError("noSpeechDetected")
