@@ -45,7 +45,7 @@ class Diarization:
     def status(self) -> Literal["skipped", "success", "failed"]:
         if self.error is not None:
             return "failed"
-        return "success" if self.requested or self.segments else "skipped"
+        return "success" if self.requested else "skipped"
 
     def renamed(self, names: Mapping[str, str]) -> Diarization:
         return replace(

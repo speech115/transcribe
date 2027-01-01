@@ -45,12 +45,11 @@ def test_options_reach_the_run(runs, monkeypatch, tmp_path, voices_file):
     vocab = tmp_path / "vocab.txt"
     vocab.write_text("GBrain\n")
     add_voice(voices_file, "Аня", [1.0])
-    flags = f"--overwrite --engine parakeet --channels split --denoise --vocab {vocab}".split()
+    flags = f"--overwrite --engine parakeet --vocab {vocab}".split()
     assert cli.main(["call.m4a", "--out", str(tmp_path), "--formats", "vtt,srt,vtt", *flags]) == 0
     _, dest, opts = runs[-1]
     assert dest == OutDir(tmp_path, overwrite=True)
     assert (opts.asr, opts.formats) == (Asr("parakeet"), ("srt", "vtt"))
-    assert (opts.channels, opts.denoise) == ("split", True)
     assert opts.vocab[0].canonical == "GBrain" and opts.voices == {"Аня": Voice((1.0,), 1)}
 
     monkeypatch.setenv("TRANSCRIBE_VOCAB", str(vocab))
@@ -59,7 +58,7 @@ def test_options_reach_the_run(runs, monkeypatch, tmp_path, voices_file):
 
 
 @pytest.mark.parametrize(
-    "argv", [[], ["a", "--formats", "ass"], ["a", "b", "--out", "x"], ["a", "--channels", "x"]]
+    "argv", [[], ["a", "--formats", "ass"], ["a", "b", "--out", "x"], ["a", "--engine", "x"]]
 )
 def test_bad_usage_exits_before_any_run(runs, argv):
     with pytest.raises(SystemExit):

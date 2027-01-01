@@ -4,12 +4,11 @@ import re
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import chain, count
 from pathlib import Path
 
-from . import RunError, Word, fluid, gigaam
+from . import RunError, fluid, gigaam
 from .artifacts import (
     ARTIFACT_NAMES,
     Engine,
@@ -20,12 +19,11 @@ from .artifacts import (
     publish,
     render,
 )
-from .fluid import Diarization, SpeakerCount, Speakers
+from .fluid import Diarization, Speakers
 from .language import detect_language
-from .media import Channels, LocalFile, Source, parse_source, prepare
-from .turns import assign_speakers
+from .media import LocalFile, Source, parse_source, prepare
 from .vocab import VocabEntry, apply_vocab
-from .voices import Segment, Voice, VoiceStore
+from .voices import Voice, VoiceStore
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,8 +47,6 @@ class RunOptions:
     speakers: Speakers = "auto"
     asr: Asr | None = None  # None: listen to the recording and decide
     formats: tuple[SubtitleFormat, ...] = ()
-    channels: Channels = "auto"
-    denoise: bool = False
     vocab: tuple[VocabEntry, ...] = ()
     voices: VoiceStore = field(default_factory=dict[str, Voice])
 
@@ -62,13 +58,6 @@ class RunResult:
     duration_s: float
     language: str
     diar_error: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class _Speech:
-    words: tuple[Word, ...]
-    asr: Asr
-    seconds: float
 
 
 def _stage(text: str) -> None:
@@ -84,7 +73,7 @@ def pick_asr(engine: str, lang: str) -> Asr | None:
     return None if engine == lang == "auto" else Asr("parakeet", lang)
 
 
-def _recognize(wav: Path, opts: RunOptions) -> _Speech:
+def _recognize(wav: Path, opts: RunOptions) -> Transcript:
     started = time.perf_counter()
     asr = opts.asr
     if asr is None:
@@ -96,94 +85,26 @@ def _recognize(wav: Path, opts: RunOptions) -> _Speech:
         words, heard = fluid.transcribe(wav, asr.lang)
         lang = heard if asr.lang == "auto" else asr.lang
     seconds = time.perf_counter() - started
-    return _Speech(apply_vocab(words, opts.vocab), Asr(asr.engine, lang), seconds)
-
-
-def _transcript(
-    words: tuple[Word, ...], asr: Asr, seconds: float, diarization: Diarization
-) -> Transcript:
     if not words:
         raise RunError("ASR вернул пустой результат")
-    lang = asr.lang if asr.lang != "auto" else detect_language(" ".join(w["text"] for w in words))
-    return Transcript(words, asr.engine, lang, seconds, diarization)
+    words = apply_vocab(words, opts.vocab)
+    if lang == "auto":
+        lang = detect_language(" ".join(w["text"] for w in words))
+    return Transcript(words, asr.engine, lang, seconds, Diarization(requested=False))
 
 
-def _or_failed(finish: Callable[[], Diarization]) -> Diarization:
-    """A transcript without speakers is still useful, so a diarization failure is only noted."""
-    try:
-        return finish()
-    except RunError as exc:
-        return Diarization(error=" ".join(str(exc).split())[:500])
-
-
-def _transcribe_mono(wav: Path, opts: RunOptions) -> Transcript:
+def _transcribe(wav: Path, opts: RunOptions) -> Transcript:
     _stage("Transcribing…")
     if opts.speakers == "off":
-        speech, diar = _recognize(wav, opts), Diarization(requested=False)
-    else:
-        with fluid.diarizing(wav, opts.speakers, opts.voices) as finish:
-            speech = _recognize(wav, opts)
-            _stage("Identifying speakers…")
-            diar = _or_failed(finish)
-    return _transcript(speech.words, speech.asr, speech.seconds, diar)
-
-
-def _speech_spans(words: Sequence[Word], speaker: str) -> tuple[Segment, ...]:
-    spans: list[Segment] = []
-    for word in words:
-        if spans and word["start"] - spans[-1].end <= 1.5:
-            spans[-1] = spans[-1]._replace(end=max(spans[-1].end, word["end"]))
-        else:
-            spans.append(Segment(word["start"], word["end"], speaker))
-    return tuple(spans)
-
-
-def _diarize_channel(
-    wav: Path, words: Sequence[Word], speakers: SpeakerCount, opts: RunOptions
-) -> Diarization:
-    if opts.speakers == "off" or not words:
-        return Diarization(requested=False)
-    return _or_failed(lambda: fluid.diarize(wav, speakers, opts.voices))
-
-
-def _unnamed(diar: Diarization) -> dict[str, str]:
-    """Labels that matched no saved voice, with their names on the second channel."""
-    labels = {seg.speaker for seg in diar.segments if re.fullmatch(r"S\d+", seg.speaker)}
-    return {label: f"CH{int(label[1:]) + 1}" for label in labels}
-
-
-def _transcribe_call(left: Path, right: Path, opts: RunOptions) -> Transcript:
-    """A call with the recording's owner on the left channel and everyone else on the right."""
-    _stage("Transcribing…")
-    mine, theirs = _recognize(left, opts), _recognize(right, opts)
-    _stage("Identifying speakers…")
-    me = _diarize_channel(left, mine.words if opts.voices else (), 1, opts)
-    if _unnamed(me):
-        me = Diarization()
-    others = max(opts.speakers - 1, 1) if isinstance(opts.speakers, int) else "auto"
-    them = _diarize_channel(right, theirs.words, others, opts)
-    them = them.renamed(_unnamed(them))
-    words: list[Word] = []
-    segments: list[Segment] = []
-    for speech, diar, channel in ((mine, me, "CH1"), (theirs, them, "CH2")):
-        found = diar.segments or _speech_spans(speech.words, channel)
-        names = {seg.speaker for seg in found}
-        fallback = found[0].speaker if len(names) == 1 else channel
-        speakers = assign_speakers(speech.words, found)
-        for word, speaker in zip(speech.words, speakers, strict=True):
-            word["speaker"] = speaker or fallback
-        words += speech.words
-        segments += found
-    diarization = Diarization(
-        requested=opts.speakers != "off",
-        segments=tuple(sorted(segments, key=lambda seg: seg.start)),
-        vectors={**me.vectors, **them.vectors},
-        elapsed_s=me.elapsed_s + them.elapsed_s,
-        error="; ".join(diar.error for diar in (me, them) if diar.error) or None,
-    )
-    main = mine if len(mine.words) >= len(theirs.words) else theirs
-    ordered = tuple(sorted(words, key=lambda word: word["start"]))
-    return _transcript(ordered, main.asr, mine.seconds + theirs.seconds, diarization)
+        return _recognize(wav, opts)
+    with fluid.diarizing(wav, opts.speakers, opts.voices) as finish:
+        transcript = _recognize(wav, opts)
+        _stage("Identifying speakers…")
+        try:
+            diar = finish()
+        except RunError as exc:  # a transcript without speakers is still useful
+            diar = Diarization(error=" ".join(str(exc).split())[:500])
+    return replace(transcript, diarization=diar)
 
 
 def _check_destination(source: Source, dest: Destination) -> None:
@@ -207,18 +128,13 @@ def run(raw: str, dest: Destination, opts: RunOptions) -> RunResult:
     _check_destination(source, dest)
     with tempfile.TemporaryDirectory(prefix="transcribe_") as tmp:
         _stage("Preparing audio…")
-        media = prepare(source, Path(tmp), opts.channels, denoise=opts.denoise)
-        match media.tracks:
-            case (left, right):
-                transcript = _transcribe_call(left, right, opts)
-            case (track,):
-                transcript = _transcribe_mono(track, opts)
+        media = prepare(source, Path(tmp))
+        transcript = _transcribe(media.audio, opts)
     _stage("")
     out = _resolve(dest, media.title)
     details = {
         "out_dir": str(out.path),
         **({"vocab_terms": len(opts.vocab)} if opts.vocab else {}),
-        **({"denoise": True} if opts.denoise else {}),
     }
     files = render(source, media, transcript, opts.formats, details)
     publish(out, files)

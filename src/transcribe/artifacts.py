@@ -102,7 +102,6 @@ def render(
         "turns": len(turns),
         "diarization": _diarization_info(diar),
         **_speaker_embeddings(diar),
-        **({"channels": "split"} if len(media.tracks) > 1 else {}),
         **(details or {}),
     }
     duration = format_duration(media.duration)
@@ -116,11 +115,10 @@ def render(
 
 
 def _diarization_info(diar: Diarization) -> dict[str, object]:
-    fallback = "channels" if diar.segments else "single-speaker"
     return {
         "requested": diar.requested,
         "status": diar.status,
-        "fallback": fallback if diar.status == "failed" else None,
+        "fallback": "single-speaker" if diar.status == "failed" else None,
         "error": diar.error,
     }
 
@@ -189,14 +187,13 @@ def rename_speaker(folder: Path, old: str, new: str) -> dict[str, str]:
         data: Any = json.loads(files["transcript.json"])
         manifest: Any = json.loads(files["manifest.json"])
         vectors = manifest["speaker_embeddings"]
-        items = [*data["turns"], *data["words"]]
-        if new in vectors or any(item.get("speaker") == new for item in items):
+        if new in vectors or any(turn["speaker"] == new for turn in data["turns"]):
             raise RunError(f"в {folder} уже есть спикер {new}")
-        for item in items:
-            if item.get("speaker") == old:
-                item["speaker"] = new
-            if "overlap" in item:
-                item["overlap"] = [new if name == old else name for name in item["overlap"]]
+        for turn in data["turns"]:
+            if turn["speaker"] == old:
+                turn["speaker"] = new
+            if "overlap" in turn:
+                turn["overlap"] = [new if name == old else name for name in turn["overlap"]]
         manifest["speaker_embeddings"] = {new if k == old else k: v for k, v in vectors.items()}
     files["transcript.json"], files["manifest.json"] = _to_json(data), _to_json(manifest)
     label = re.compile(rf"( · |\(\+|, ){re.escape(old)}(?= \(\+|, |\)|\])")

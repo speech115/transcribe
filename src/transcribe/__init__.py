@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from contextlib import contextmanager
-from typing import NotRequired, TypedDict
+from typing import TypedDict
 
 
 class RunError(Exception):
@@ -13,7 +13,6 @@ class Word(TypedDict):
     start: float
     end: float
     text: str
-    speaker: NotRequired[str]
 
 
 @contextmanager

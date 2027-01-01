@@ -33,7 +33,6 @@ class Engines:
         self.words = {"audio_16k": _words((0.0, 1.0, "hello"))}
         self.segments = [_segment("a")]
         self.diarizer_args = []
-        self.tail = []
 
 
 @pytest.fixture
@@ -42,8 +41,7 @@ def engines(monkeypatch, write_wav):
     reply = media.Path(os.environ["TRANSCRIBE_VOICES"]).with_name("reply.json")
     sound = write_wav("sound.wav")
 
-    def fake_extract(src, out, filters):
-        state.tail.append(list(filters))
+    def fake_extract(src, out):
         out.write_bytes(sound.read_bytes())
         return out
 
@@ -57,7 +55,6 @@ def engines(monkeypatch, write_wav):
         return real_spawn(["cp", reply, cmd[-1]])
 
     monkeypatch.setattr(media, "_extract", fake_extract)
-    monkeypatch.setattr(media, "_should_split", lambda src, channels, workdir: channels == "split")
     monkeypatch.setattr(fluid, "spawn", fake_spawn)
     monkeypatch.setattr(gigaam, "transcribe", lambda wav, lang: state.words[wav.stem])
     return state
@@ -167,54 +164,12 @@ def test_vocabulary_and_saved_voices_are_applied(engines, call, tmp_path):
         asr=RU,
         vocab=(VocabEntry("GBrain", ("джи брейн",)),),
         voices={"Серёжа": Voice((1.0, 0.0), 1)},
-        denoise=True,
     )
     run(call, OutDir(tmp_path / "out"), opts)
     manifest = _load(tmp_path / "out")
     assert manifest["vocab_terms"] == 1 and list(manifest["speaker_embeddings"]) == ["Серёжа"]
-    assert manifest["denoise"] is True and engines.tail == [[media.DENOISE_FILTER]]
     data = _load(tmp_path / "out", "transcript.json")
     assert [w["text"] for w in data["words"]] == ["GBrain,", "да"]
-
-
-def test_call_channels_become_speakers_with_overlaps(engines, call, tmp_path):
-    engines.words = {
-        "ch0": _words((0.0, 0.8, "Левый"), (1.0, 1.5, "говорит"), (1.8, 2.4, "дальше.")),
-        "ch1": _words((0.9, 1.3, "Правый"), (1.4, 2.8, "перебил.")),
-    }
-    opts = RunOptions(asr=RU, speakers="off", channels="split")
-    result = run(call, OutDir(tmp_path / "off"), opts)
-    text, manifest = result.files[0].read_text(), _load(tmp_path / "off")
-    assert manifest["channels"] == "split" and manifest["speakers"] == 2
-    assert "**[00:00 · CH1 (+CH2)]** Левый говорит дальше." in text
-    assert "**[00:01 · CH2 (+CH1)]** Правый перебил." in text
-    assert manifest["diarization"]["status"] == "success"
-
-    engines.segments = None
-    result = run(call, OutDir(tmp_path / "failed"), RunOptions(asr=RU, channels="split"))
-    info = _load(tmp_path / "failed")["diarization"]
-    assert info["status"] == "failed" and info["fallback"] == "channels"
-    assert "CoreML boom" in info["error"]
-    assert "· CH2 (+CH1)]** Правый перебил." in result.files[0].read_text()
-
-
-def test_several_people_on_the_far_channel_and_a_known_owner(engines, call, tmp_path):
-    engines.words = {
-        "ch0": _words((0.0, 1.0, "Алло")),
-        "ch1": _words((2.0, 3.0, "Привет"), (5.0, 6.0, "Здравствуйте")),
-    }
-    engines.segments = [_segment("x", 2, 3, [0.0, 1.0]), _segment("y", 5, 6, [-1.0, 0.0])]
-    opts = RunOptions(asr=RU, speakers=3, channels="split")
-    run(call, OutDir(tmp_path / "out"), opts)
-    turns = _load(tmp_path / "out", "transcript.json")["turns"]
-    assert [t["speaker"] for t in turns] == ["CH1", "CH2", "CH3"]
-    assert engines.diarizer_args[-3:-1] == ["--num-speakers", "2"]
-
-    engines.segments = [_segment("x", 0, 1, [1.0, 0.0])]
-    voices = {"Серёжа": Voice((1.0, 0.0), 1)}
-    engines.words["ch1"] = ()
-    run(call, OutDir(tmp_path / "known"), RunOptions(asr=RU, channels="split", voices=voices))
-    assert list(_load(tmp_path / "known")["speaker_embeddings"]) == ["Серёжа"]
 
 
 def test_new_folder_is_named_after_the_source(engines, tmp_path):

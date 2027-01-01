@@ -120,8 +120,6 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--vocab", type=Path, help="файл словаря терминов")
     p.add_argument("--no-vocab", action="store_true", help="не использовать словарь")
     p.add_argument("--no-voices", action="store_true", help="не подставлять имена по голосу")
-    p.add_argument("--channels", default="auto", choices=("auto", "mono", "split"))
-    p.add_argument("--denoise", action="store_true", help="шумодав и выравнивание громкости")
     return p
 
 
@@ -140,8 +138,6 @@ def _transcribe(argv: list[str]) -> int:
         speakers=speakers,
         asr=pick_asr(args.engine, args.lang),
         formats=args.formats,
-        channels=args.channels,
-        denoise=args.denoise,
         vocab=load_vocab(vocab.expanduser()) if vocab else (),
         voices={} if args.no_voices or speakers == "off" else load_voices(voices_path()),
     )

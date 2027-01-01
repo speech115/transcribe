@@ -16,8 +16,8 @@ from .voices import Segment, Vector, add_voice, load_voices, match_speakers, nor
 
 def _diarize_media(path: Path, speakers: SpeakerCount) -> Diarization:
     with tempfile.TemporaryDirectory(prefix="transcribe-voice-") as tmp:
-        media = prepare(LocalFile(path.resolve()), Path(tmp), "mono", denoise=False)
-        return diarize(media.tracks[0], speakers, {})
+        media = prepare(LocalFile(path.resolve()), Path(tmp))
+        return diarize(media.audio, speakers, {})
 
 
 def _load_scan(path: Path) -> Diarization:
